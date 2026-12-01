@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="vi" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Edge Client {{ client_id }} ({{ domain_name }}) | Federated GAT + XAI</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg-edge: #080f1d;
+      --card-edge: #10192d;
+      --border-edge: #1f2f4d;
+    }
+    body {
+      background-color: var(--bg-edge);
+      color: #e2e8f0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+    .edge-nav {
+      background: linear-gradient(90deg, #0b192e 0%, #132847 100%);
+      border-bottom: 1px solid #23406b;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+    .edge-card {
+      background-color: var(--card-edge);
+      border: 1px solid var(--border-edge);
+      border-radius: 12px;
+      box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+    }
+    .edge-card-header {
+      background-color: rgba(30, 46, 77, 0.45);
+      border-bottom: 1px solid var(--border-edge);
+      padding: 0.65rem 1rem;
+      border-top-left-radius: 12px;
+      border-top-right-radius: 12px;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    .mono {
+      font-family: 'Cascadia Code', 'Consolas', monospace;
+    }
+    .terminal-box {
+      background: #050a14;
+      color: #4ade80;
+      border: 1px solid #1e3a2f;
+      border-radius: 8px;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.78rem;
+      max-height: 185px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .json-preview-box {
+      background: #070d18;
+      color: #7dd3fc;
+      border: 1px solid #1e3a5f;
+      border-radius: 8px;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.76rem;
+      max-height: 295px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .telemetry-banner {
+      background: linear-gradient(90deg, rgba(14,165,233,0.12), rgba(16,185,129,0.1));
+      border: 1px solid rgba(56,189,248,0.35);
+      border-radius: 10px;
+      padding: 0.7rem 0.95rem;
+    }
+    .telemetry-banner.training-live {
+      border-color: #f59e0b;
+      background: linear-gradient(90deg, rgba(245,158,11,0.18), rgba(239,68,68,0.12));
+      box-shadow: 0 0 18px rgba(245, 158, 11, 0.35);
+    }
+    #localVisCanvas {
+      width: 100%;
+      height: 305px;
+      background: radial-gradient(circle at center, #0e182e 0%, #060b16 100%);
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+    }
+    .zero-day-alert {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid #ef4444;
+      color: #fecaca;
+      border-radius: 8px;
+      padding: 0.65rem 0.85rem;
+      animation: blinkBorder 1.2s infinite alternate;
+    }
+    @keyframes blinkBorder {
+      from { box-shadow: 0 0 4px rgba(239, 68, 68, 0.3); }
+      to { box-shadow: 0 0 16px rgba(239, 68, 68, 0.75); }
+    }
+    .metric-mini {
+      background: #0b1324;
+      border: 1px solid #223456;
+      border-radius: 8px;
+      padding: 0.5rem;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <!-- Top Header -->
+  <nav class="edge-nav py-2 px-3 mb-3">
+    <div class="container-fluid d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div class="d-flex align-items-center gap-3">
+        <span class="fs-4 text-info"><i class="bi bi-cpu-fill"></i></span>
+        <div>
+          <div class="fw-bold text-white">
+            EDGE AI GATEWAY — DOMAIN {{ client_id }}: <span class="text-info">{{ domain_name }}</span>
+            <span id="wsStatus" class="badge bg-secondary ms-2" style="font-size:0.7rem;">WS...</span>
+          </div>
+          <div class="small text-secondary mono">
+            Pod: <span class="text-light" id="hdrPodHost">--</span> | Pod IP: <span id="hdrPodIp">--</span> | Giới hạn Edge: <span class="text-warning" id="hdrLimits">CPU 500m / RAM 1Gi</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <span class="badge bg-dark border border-info text-info py-2 px-3 mono">
+          <i class="bi bi-activity me-1"></i>Sniffer :9999 (NodePort :<span id="hdrNodePort">30001</span>) |
+          <span id="hdrPkts">0</span> pkts (<span id="hdrPps">0.0</span> pkt/s)
+        </span>
+        <span id="hdrModelBadge" class="badge bg-secondary py-2 px-3 fs-6 mono">Model: Chưa nạp</span>
+        <a href="http://localhost:8000" target="_blank" class="btn btn-sm btn-outline-light">
+          <i class="bi bi-cloud-check-fill me-1"></i>Cloud SOC (:8000)
+        </a>
+      </div>
+    </div>
+  </nav>
+
+  <div class="container-fluid px-3 pb-4">
+    <!-- SECTION 1: INTERACTIVE EDGE PROVISIONING & LOCAL DATASET CHART -->
+    <div class="edge-card mb-3">
+      <div class="edge-card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-box-arrow-in-down text-info me-2"></i>1. KHỞI TẠO HỆ THỐNG BIÊN (PROVISIONING MODEL &amp; ĐỒ THỊ MIỀN CỤC BỘ)</span>
+        <span id="readyStateBadge" class="badge bg-warning text-dark">STANDBY - Chờ khởi tạo</span>
+      </div>
+      <div class="p-3">
+        <div class="row g-3 align-items-center">
+          <div class="col-lg-7">
+            <div class="row g-2">
+              <div class="col-md-6">
+                <div class="p-3 rounded border border-secondary bg-dark bg-opacity-50 h-100 d-flex flex-column justify-content-between">
+                  <div>
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                      <span class="fw-bold small text-info">Bước 1A: Mô hình Toàn cục (Cloud &rarr; Edge)</span>
+                      <span id="stepModelStatus" class="badge bg-secondary">Chưa nạp</span>
+                    </div>
+                    <p class="small text-secondary mb-2">
+                      Nhận trọng số nền <code>global_model_v1.pth</code> (3 lớp: <code>Normal</code>, <code>DoS</code>, <code>Recon</code>; chưa biết <code>DDoS</code>) từ Pod Cloud Server.
+                    </p>
+                  </div>
+                  <button id="btnInitModel" onclick="initModel()" class="btn btn-sm btn-primary w-100 fw-semibold">
+                    <i class="bi bi-cloud-download me-1"></i>Tải Global Model từ Cloud Server
+                  </button>
+                </div>
+              </div>
+
+              <div class="col-md-6">
+                <div class="p-3 rounded border border-secondary bg-dark bg-opacity-50 h-100 d-flex flex-column justify-content-between">
+                  <div>
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                      <span class="fw-bold small text-success">Bước 1B: Đồ thị Miền Cục bộ (Tại Edge Pod)</span>
+                      <span id="stepDataStatus" class="badge bg-secondary">Chưa nạp</span>
+                    </div>
+                    <p class="small text-secondary mb-2">
+                      Nạp trực tiếp <code>client_{{ client_id }}_graphs.pt</code>, <code>scaler_{{ client_id }}.pkl</code> &amp; <code>le_proto.pkl</code> lưu riêng tại ổ đĩa Pod biên (không qua Cloud).
+                    </p>
+                  </div>
+                  <button id="btnInitDataset" onclick="initDataset()" class="btn btn-sm btn-success w-100 fw-semibold">
+                    <i class="bi bi-database-fill-add me-1"></i>Nạp Đồ thị &amp; Bộ chuẩn hóa Miền {{ domain_name }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-lg-5">
+            <div class="small fw-semibold text-light mb-1">
+              <i class="bi bi-pie-chart-fill text-info me-1"></i>Phân bố Tập Đồ thị Huấn luyện Cục bộ tại Pod {{ domain_name }}:
+            </div>
+            <div style="height: 135px;">
+              <canvas id="datasetDistChart"></canvas>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 2: LIVE SNIFFER + DEMO CONTROLS + IPTABLES ISOLATION -->
+    <div class="row g-3 mb-3">
+      <!-- Traffic Capture & GAT Detection -->
+      <div class="col-lg-6">
+        <div class="edge-card h-100">
+          <div class="edge-card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-radar text-danger me-2"></i>2. BẮT GÓI TIN SỐNG KALI LINUX &amp; PHÁT HIỆN BẤT THƯỜNG (BOTNET-GAT)</span>
+            <span id="snifferEngineBadge" class="badge bg-dark border border-info text-info mono">Port 9999 Active</span>
+          </div>
+          <div class="p-3">
+            <div class="p-2 rounded bg-dark border border-secondary mb-3 small mono">
+              <span class="text-warning fw-bold"><i class="bi bi-terminal-fill me-1"></i>Lệnh bắn thật từ Kali Linux:</span>
+              <code class="text-info ms-1">sudo hping3 -S -p <span id="kaliPortCmd">30001</span> --flood &lt;IP_Windows&gt;</code>
+            </div>
+
+            <div class="small text-secondary mb-1 fw-semibold">Nút điều khiển dự phòng (Demo Controls - Bơm đồ thị trực tiếp):</div>
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              <button onclick="simulateTraffic('normal')" class="btn btn-sm btn-outline-success fw-semibold">
+                <i class="bi bi-check-circle me-1"></i>Bơm lưu lượng Normal
+              </button>
+              <button onclick="simulateTraffic('ddos')" class="btn btn-sm btn-danger fw-semibold">
+                <i class="bi bi-lightning-fill me-1"></i>Giả lập tấn công DDoS (ddos_attack_samples.pt)
+              </button>
+              <button onclick="simulateTraffic('dos')" class="btn btn-sm btn-outline-warning fw-semibold">
+                <i class="bi bi-exclamation-triangle me-1"></i>Giả lập tấn công DoS
+              </button>
+            </div>
+
+            <!-- Detection Result Box -->
+            <div id="detectionBox" class="p-3 rounded border border-secondary bg-dark bg-opacity-50">
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <div>
+                  <span class="small text-secondary">Nguồn đồ thị mới nhất:</span>
+                  <div id="detSource" class="fw-semibold text-light small">Chưa có lưu lượng</div>
+                </div>
+                <div class="text-end">
+                  <span id="detPredBadge" class="badge bg-secondary fs-6">--</span>
+                  <div id="detConfText" class="small mono text-info mt-1">Confidence: --%</div>
+                </div>
+              </div>
+
+              <!-- Softmax Probabilities -->
+              <div class="row g-2 text-center mt-1" id="probBarsRow">
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Normal</div><div id="pNormal" class="fw-bold text-success mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DDoS</div><div id="pDDoS" class="fw-bold text-danger mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DoS</div><div id="pDoS" class="fw-bold text-warning mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Recon</div><div id="pRecon" class="fw-bold text-info mono">--%</div></div></div>
+              </div>
+
+              <div id="zeroDayBanner" class="zero-day-alert mt-3 d-none small">
+                <i class="bi bi-shield-exclamation me-1 fs-6"></i>
+                <span id="zeroDayText"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real iptables Firewall Isolation -->
+      <div class="col-lg-6">
+        <div class="edge-card h-100">
+          <div class="edge-card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-fire text-warning me-2"></i>3. CÔ LẬP TẦNG MẠNG THỰC TẾ BẰNG IPTABLES (NET_ADMIN)</span>
+            <button onclick="refreshIptables()" class="btn btn-xs btn-sm btn-outline-info py-0 px-2">
+              <i class="bi bi-arrow-repeat me-1"></i>Làm mới iptables -L
+            </button>
+          </div>
+          <div class="p-3">
+            <!-- Suspect IP List -->
+            <div class="small fw-semibold text-light mb-2">Danh sách IP nguồn nghi vấn phát hiện tại biên:</div>
+            <div id="suspectIpContainer" class="mb-2">
+              <div class="text-secondary small fst-italic">Chưa có IP nghi vấn nào.</div>
+            </div>
+
+            <!-- Manual IP Block / Unblock Input -->
+            <div class="input-group input-group-sm mb-3">
+              <span class="input-group-text bg-dark border-secondary text-secondary mono">IP Nguồn</span>
+              <input id="manualIpInput" type="text" class="form-control bg-dark border-secondary text-light mono" placeholder="VD: IP máy ảo Kali 192.168.x.x" />
+              <button onclick="isolateIpManual()" class="btn btn-danger fw-semibold">
+                <i class="bi bi-slash-circle me-1"></i>Cô lập IP (iptables DROP)
+              </button>
+              <button onclick="unblockIpManual()" class="btn btn-outline-success fw-semibold">
+                Gỡ chặn (Unblock)
+              </button>
+            </div>
+
+            <div class="small text-secondary mb-1 mono">
+              Output thực tế từ nhân Linux của Pod (<code>iptables -L INPUT -n -v</code>):
+            </div>
+            <div id="iptablesTerminal" class="terminal-box mono">Đang tải bảng quy tắc iptables...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 3: LOCAL FINE-TUNING ("TRAIN Ở ĐÂU?") + LIVE CONVERGENCE & BEFORE/AFTER CHARTS -->
+    <div class="edge-card mb-3">
+      <div class="edge-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span><i class="bi bi-gpu-card text-success me-2"></i>4. HUẤN LUYỆN CỤC BỘ TẠI BIÊN (LOCAL FINE-TUNING) &amp; ĐỒNG BỘ HỌC LIÊN KẾT</span>
+        <span class="badge bg-success bg-opacity-25 border border-success text-success mono">
+          <i class="bi bi-shield-check me-1"></i>Dữ liệu thô chỉ lưu cục bộ tại Pod — 0 Byte gửi lên Cloud
+        </span>
+      </div>
+      <div class="p-3">
+        <!-- Hardware & Execution Location Banner ("CHÚNG TRAIN Ở ĐÂU?") -->
+        <div id="trainLocationBanner" class="telemetry-banner mb-3">
+          <div class="row g-2 align-items-center">
+            <div class="col-lg-8">
+              <div class="fw-bold text-info small text-uppercase mb-1">
+                <i class="bi bi-geo-alt-fill text-warning me-1"></i>Định vị Môi trường Thực thi Huấn luyện (Where Training Happens):
+              </div>
+              <div class="mono small text-light">
+                Container Host: <strong class="text-warning" id="telHost">--</strong> (<span id="telIp">--</span>) |
+                Thiết bị: <strong class="text-info" id="telDevice">PyTorch CPU</strong> |
+                Cgroup: <strong id="telCgroup">CPU 500m / RAM 1024 MiB</strong> |
+                RAM đang dùng: <strong class="text-success" id="telRss">-- MB</strong>
+              </div>
+              <div class="small text-secondary mt-1">
+                Vòng lặp tối ưu <code>AdamW</code> chạy <strong>100% bên trong Pod Edge {{ client_id }} ({{ domain_name }})</strong> trên đồ thị tấn công vừa bắt được trộn cùng tập Replay cục bộ (chống quên kiến thức cũ).
+              </div>
+            </div>
+            <div class="col-lg-4 d-flex flex-column gap-2">
+              <button id="btnLocalTrain" onclick="startLocalTrain()" class="btn btn-warning text-dark fw-bold btn-sm py-2">
+                <i class="bi bi-play-circle-fill me-1"></i>1. Gán nhãn DDoS (y=1) &amp; Train Cục bộ (6 Epochs)
+              </button>
+              <div class="d-flex gap-2">
+                <button id="btnSendWeights" onclick="sendWeights()" class="btn btn-primary fw-semibold btn-sm flex-grow-1">
+                  <i class="bi bi-cloud-upload-fill me-1"></i>2. Upload Trọng số (.pth)
+                </button>
+                <button onclick="manualReloadModel()" class="btn btn-outline-info btn-sm" title="Tải nóng Global Model mới nhất từ Cloud">
+                  <i class="bi bi-arrow-clockwise"></i> Hot-Reload
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dual Visual Training Charts -->
+        <div class="row g-3">
+          <div class="col-lg-6">
+            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="small fw-semibold text-light">
+                  <i class="bi bi-graph-down-arrow text-warning me-1"></i>Biểu đồ Hội tụ Theo từng Epoch (Loss &amp; Accuracy trực tiếp)
+                </span>
+                <span id="epochStatusText" class="mono small text-warning">Chưa chạy Fine-tune</span>
+              </div>
+              <div style="height: 210px;">
+                <canvas id="epochLineChart"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-lg-6">
+            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="small fw-semibold text-light">
+                  <i class="bi bi-bar-chart-fill text-info me-1"></i>Độ chính xác 4 Lớp: Trước (v1) vs. Sau Fine-tune / Hot-Reload v2
+                </span>
+                <span id="afterAccBadge" class="mono small text-success">--</span>
+              </div>
+              <div style="height: 210px;">
+                <canvas id="beforeAfterChart"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Epoch Stream Log -->
+        <div class="mt-2">
+          <div id="trainEpochLog" class="terminal-box mono" style="max-height: 110px;">Chờ kích hoạt Local Fine-tuning...</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 4: LOCAL XAI ENGINE & ANONYMIZED JSON PREVIEW -->
+    <div class="edge-card">
+      <div class="edge-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span><i class="bi bi-eye-fill text-info me-2"></i>5. LOCAL XAI ENGINE (CHẠY TẠI EDGE CPU) &amp; ẨN DANH SUBGRAPH TRƯỚC KHI GỬI CLOUD</span>
+        <div class="d-flex gap-2">
+          <button id="btnXaiRollout" onclick="runXai('attention_rollout')" class="btn btn-sm btn-info text-dark fw-bold">
+            <i class="bi bi-lightning-charge-fill me-1"></i>Attention Rollout (~vài ms) + Báo Cloud
+          </button>
+          <button id="btnXaiGnn" onclick="runXai('gnn_explainer')" class="btn btn-sm btn-outline-warning fw-semibold">
+            <i class="bi bi-bezier2 me-1"></i>GNNExplainer (60 Epochs CPU) + Báo Cloud
+          </button>
+        </div>
+      </div>
+      <div class="p-3">
+        <div class="row g-3">
+          <!-- Local Subgraph (with Real IPs for Domain Admin) -->
+          <div class="col-lg-6">
+            <div class="small fw-semibold text-light mb-1">
+              Subgraph Giải thích Nội bộ (Hiển thị IP thật cho Quản trị viên Miền {{ domain_name }}):
+            </div>
+            <div id="localVisCanvas"></div>
+            <div class="row g-2 mt-2">
+              <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Fidelity+</div><div id="xFidP" class="fw-bold text-info mono">--</div></div></div>
+              <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Fidelity-</div><div id="xFidM" class="fw-bold text-warning mono">--</div></div></div>
+              <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Sparsity</div><div id="xSpar" class="fw-bold text-success mono">--%</div></div></div>
+              <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Edge Latency</div><div id="xLat" class="fw-bold text-danger mono">-- ms</div></div></div>
+            </div>
+          </div>
+
+          <!-- Anonymized JSON Payload Preview sent to Cloud -->
+          <div class="col-lg-6">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="small fw-semibold text-success">
+                <i class="bi bi-file-earmark-lock2-fill me-1"></i>Bản Xem trước Gói JSON Đã Ẩn danh IP (<code>Node_1, Node_2...</code>) Gửi lên Cloud:
+              </span>
+              <span id="cloudSentBadge" class="badge bg-secondary">Chưa gửi</span>
+            </div>
+            <div id="anonJsonPreview" class="json-preview-box mono">// Chọn Attention Rollout hoặc GNNExplainer để giải thích đồ thị tại Edge CPU và xem gói JSON đã ẩn danh IP trước khi đẩy lên Cloud Dashboard...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 9999">
+    <div id="edgeToast" class="toast align-items-center text-bg-info border-0" role="alert">
+      <div class="d-flex">
+        <div id="edgeToastMsg" class="toast-body fw-semibold text-dark">Thông báo</div>
+        <button type="button" class="btn-close me-2 m-auto" data-bs-dismiss="toast"></button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script>
+    let datasetChart = null;
+    let epochChart = null;
+    let beforeAfterChart = null;
+    let localVis = null;
+
+    function notify(msg, cls = 'text-bg-info') {
+      const el = document.getElementById('edgeToast');
+      el.className = `toast align-items-center border-0 ${cls}`;
+      document.getElementById('edgeToastMsg').textContent = msg;
+      new bootstrap.Toast(el, { delay: 3800 }).show();
+    }
+
+    function initEdgeCharts() {
+      // 1. Dataset Distribution Chart
+      datasetChart = new Chart(document.getElementById('datasetDistChart').getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ['Normal', 'DDoS (Zero-Day)', 'DoS', 'Reconnaissance'],
+          datasets: [{
+            label: 'Số đồ thị Huấn luyện tại Pod Biên',
+            data: [0, 0, 0, 0],
+            backgroundColor: ['#10b981', '#ef4444', '#f59e0b', '#38bdf8'],
+            borderRadius: 5
+          }]
+        },
+        options: {
+          indexAxis: 'y',
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.1)' } },
+            y: { ticks: { color: '#e2e8f0', font: { size: 11 } }, grid: { display: false } }
+          },
+          plugins: { legend: { display: false } }
+        }
+      });
+
+      // 2. Live Epoch Convergence Line Chart
+      epochChart = new Chart(document.getElementById('epochLineChart').getContext('2d'), {
+        type: 'line',
+        data: {
+          labels: [],
+          datasets: [
+            {
+              label: 'Loss',
+              data: [],
+              yAxisID: 'yLoss',
+              borderColor: '#f59e0b',
+              backgroundColor: 'rgba(245,158,11,0.2)',
+              tension: 0.3,
+              fill: true,
+              pointRadius: 4
+            },
+            {
+              label: 'Overall Train Acc (%)',
+              data: [],
+              yAxisID: 'yAcc',
+              borderColor: '#10b981',
+              tension: 0.3,
+              pointRadius: 4
+            },
+            {
+              label: 'DDoS Class Acc (%)',
+              data: [],
+              yAxisID: 'yAcc',
+              borderColor: '#38bdf8',
+              borderDash: [4, 3],
+              tension: 0.3,
+              pointRadius: 4
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            yLoss: {
+              type: 'linear',
+              position: 'left',
+              beginAtZero: true,
+              title: { display: true, text: 'Loss', color: '#f59e0b' },
+              ticks: { color: '#fbbf24' },
+              grid: { color: 'rgba(148,163,184,0.1)' }
+            },
+            yAcc: {
+              type: 'linear',
+              position: 'right',
+              min: 0,
+              max: 105,
+              title: { display: true, text: 'Accuracy (%)', color: '#10b981' },
+              ticks: { color: '#34d399', callback: v => v + '%' },
+              grid: { drawOnChartArea: false }
+            },
+            x: { ticks: { color: '#cbd5e1' } }
+          },
+          plugins: { legend: { labels: { color: '#e2e8f0', boxWidth: 12, font: { size: 11 } } } }
+        }
+      });
+
+      // 3. Before vs After 4-Class Accuracy Chart
+      beforeAfterChart = new Chart(document.getElementById('beforeAfterChart').getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ['Normal', 'DDoS (Zero-Day)', 'DoS', 'Reconnaissance'],
+          datasets: [
+            {
+              label: 'Trước (Model v1 - 3 Lớp)',
+              data: [0, 0, 0, 0],
+              backgroundColor: 'rgba(148, 163, 184, 0.5)',
+              borderColor: '#94a3b8',
+              borderWidth: 1.5,
+              borderRadius: 4
+            },
+            {
+              label: 'Sau Fine-tune / Hot-Reload v2',
+              data: [0, 0, 0, 0],
+              backgroundColor: 'rgba(16, 185, 129, 0.8)',
+              borderColor: '#10b981',
+              borderWidth: 1.5,
+              borderRadius: 4
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, max: 105, ticks: { color: '#94a3b8', callback: v => v + '%' }, grid: { color: 'rgba(148,163,184,0.1)' } },
+            x: { ticks: { color: '#e2e8f0', font: { size: 11 } }, grid: { display: false } }
+          },
+          plugins: { legend: { labels: { color: '#e2e8f0', boxWidth: 12, font: { size: 11 } } } }
+        }
+      });
+    }
+
+    function renderState(st) {
+      if (!st) return;
+      // Header & Telemetry
+      const tel = st.telemetry || {};
+      document.getElementById('hdrPodHost').textContent = tel.pod_hostname || '--';
+      document.getElementById('hdrPodIp').textContent = tel.pod_ip || '--';
+      document.getElementById('hdrLimits').textContent = `CPU ${tel.cpu_limit || '500m'} / RAM ${tel.mem_limit || '1024 MiB'}`;
+      document.getElementById('hdrNodePort').textContent = st.node_port_hint || '30001';
+      document.getElementById('kaliPortCmd').textContent = st.node_port_hint || '30001';
+
+      document.getElementById('telHost').textContent = tel.pod_hostname || '--';
+      document.getElementById('telIp').textContent = tel.pod_ip || '--';
+      document.getElementById('telDevice').textContent = tel.compute_device || 'PyTorch CPU';
+      document.getElementById('telCgroup').textContent = `CPU ${tel.cpu_limit} / RAM ${tel.mem_limit}`;
+      document.getElementById('telRss').textContent = `${tel.rss_memory_mb || '--'} MB`;
+
+      // Sniffer stats
+      if (st.sniffer) {
+        document.getElementById('hdrPkts').textContent = st.sniffer.total_packets;
+        document.getElementById('hdrPps').textContent = st.sniffer.current_pps;
+        document.getElementById('snifferEngineBadge').textContent =
+          st.sniffer.scapy_active ? 'Scapy NET_RAW + Socket :9999' : 'Socket Listener :9999';
+      }
+
+      // Model & Dataset Provisioning Badges
+      const mBadge = document.getElementById('hdrModelBadge');
+      const stepM = document.getElementById('stepModelStatus');
+      if (st.model_loaded) {
+        mBadge.className = st.model_version.includes('v2') ? 'badge bg-success py-2 px-3 fs-6 mono' : 'badge bg-primary py-2 px-3 fs-6 mono';
+        mBadge.textContent = `Model: ${st.model_version}`;
+        stepM.className = 'badge bg-success';
+        stepM.textContent = `Đã nạp ${st.model_version}`;
+      } else {
+        mBadge.className = 'badge bg-secondary py-2 px-3 fs-6 mono';
+        mBadge.textContent = 'Model: Chưa nạp';
+        stepM.className = 'badge bg-secondary';
+        stepM.textContent = 'Chưa nạp';
+      }
+
+      const stepD = document.getElementById('stepDataStatus');
+      if (st.dataset_loaded && st.dataset_summary?.train_by_class) {
+        stepD.className = 'badge bg-success';
+        stepD.textContent = `${st.dataset_summary.total_graphs} đồ thị`;
+        const tc = st.dataset_summary.train_by_class;
+        const ddosCnt = (tc['DDoS'] || 0) + (st.dataset_summary.new_ddos_labeled || 0);
+        datasetChart.data.datasets[0].data = [tc['Normal'] || 0, ddosCnt, tc['DoS'] || 0, tc['Reconnaissance'] || 0];
+        datasetChart.update();
+      } else {
+        stepD.className = 'badge bg-secondary';
+        stepD.textContent = 'Chưa nạp';
+        datasetChart.data.datasets[0].data = [0, 0, 0, 0];
+        datasetChart.update();
+      }
+
+      const readyB = document.getElementById('readyStateBadge');
+      if (st.model_loaded && st.dataset_loaded) {
+        readyB.className = 'badge bg-success';
+        readyB.textContent = `READY — Sẵn sàng Giám sát & Suy luận (${st.model_version})`;
+      } else {
+        readyB.className = 'badge bg-warning text-dark';
+        readyB.textContent = 'STANDBY — Hãy nạp Model & Đồ thị miền';
+      }
+
+      // Detection Panel
+      if (st.last_detection) {
+        const d = st.last_detection;
+        document.getElementById('detSource').textContent = `${d.source} (${d.num_nodes} đỉnh, ${d.num_edges} cạnh)`;
+        const pb = document.getElementById('detPredBadge');
+        pb.textContent = d.predicted_class;
+        pb.className = d.predicted_class === 'Normal' ? 'badge bg-success fs-6'
+          : (d.predicted_class === 'DDoS' ? 'badge bg-danger fs-6' : 'badge bg-warning text-dark fs-6');
+        document.getElementById('detConfText').textContent = `Confidence: ${d.confidence_pct}% (${d.model_version})`;
+
+        if (d.probabilities) {
+          document.getElementById('pNormal').textContent = d.probabilities['Normal'] + '%';
+          document.getElementById('pDDoS').textContent = d.probabilities['DDoS'] + '%';
+          document.getElementById('pDoS').textContent = d.probabilities['DoS'] + '%';
+          document.getElementById('pRecon').textContent = d.probabilities['Reconnaissance'] + '%';
+        }
+
+        const zd = document.getElementById('zeroDayBanner');
+        if (d.is_zero_day_anomaly) {
+          zd.classList.remove('d-none');
+          document.getElementById('zeroDayText').textContent = d.anomaly_reason;
+        } else {
+          zd.classList.add('d-none');
+        }
+      }
+
+      // Suspect IPs & iptables
+      renderSuspectIps(st.suspect_ips || []);
+      if (st.iptables_output) {
+        document.getElementById('iptablesTerminal').textContent = st.iptables_output;
+      }
+
+      // Training Banner & Epoch History
+      const banner = document.getElementById('trainLocationBanner');
+      if (st.training_state === 'TRAINING') {
+        banner.classList.add('training-live');
+      } else {
+        banner.classList.remove('training-live');
+      }
+
+      if (Array.isArray(st.epoch_history) && st.epoch_history.length > 0) {
+        updateEpochChartFromHistory(st.epoch_history);
+      }
+
+      if (st.eval_before || st.eval_after) {
+        const cls = ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
+        if (st.eval_before) {
+          beforeAfterChart.data.datasets[0].data = cls.map(c => st.eval_before.per_class_acc[c] || 0);
+        }
+        if (st.eval_after) {
+          beforeAfterChart.data.datasets[1].label = `Sau cập nhật (${st.model_version})`;
+          beforeAfterChart.data.datasets[1].data = cls.map(c => st.eval_after.per_class_acc[c] || 0);
+          document.getElementById('afterAccBadge').textContent =
+            `DDoS Acc: ${st.eval_after.per_class_acc['DDoS']}% | Overall: ${st.eval_after.overall_acc}%`;
+        }
+        beforeAfterChart.update();
+      }
+
+      if (st.last_xai_result) {
+        renderXaiResult(st.last_xai_result);
+      }
+    }
+
+    function renderSuspectIps(list) {
+      const box = document.getElementById('suspectIpContainer');
+      if (!list.length) {
+        box.innerHTML = `<div class="text-secondary small fst-italic">Chưa có IP nghi vấn nào.</div>`;
+        return;
+      }
+      box.innerHTML = list.map(item => {
+        const isIso = item.status === 'ISOLATED';
+        const badge = isIso
+          ? '<span class="badge bg-danger">ISOLATED (IPTABLES DROP)</span>'
+          : '<span class="badge bg-warning text-dark">SUSPECT</span>';
+        return `
+          <div class="d-flex flex-wrap justify-content-between align-items-center p-2 mb-1 rounded bg-dark border border-secondary">
+            <div class="mono small">
+              <strong class="text-white">${item.ip}</strong> ${badge}
+              <span class="text-secondary ms-2">(${item.packets} pkts | Lúc ${item.last_seen})</span>
+            </div>
+            <div class="d-flex gap-1 mt-1 mt-sm-0">
+              <button onclick="isolateIp('${item.ip}')" class="btn btn-xs btn-sm btn-danger py-0 px-2">Cô lập IP (DROP)</button>
+              <button onclick="unblockIp('${item.ip}')" class="btn btn-xs btn-sm btn-outline-success py-0 px-2">Gỡ chặn</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function updateEpochChartFromHistory(hist) {
+      epochChart.data.labels = hist.map(h => `Epoch ${h.epoch}`);
+      epochChart.data.datasets[0].data = hist.map(h => h.loss);
+      epochChart.data.datasets[1].data = hist.map(h => h.train_acc);
+      epochChart.data.datasets[2].data = hist.map(h => h.ddos_acc);
+      epochChart.update();
+
+      const last = hist[hist.length - 1];
+      document.getElementById('epochStatusText').textContent =
+        `Epoch ${last.epoch}/6 | Loss=${last.loss} | DDoS Acc=${last.ddos_acc}% (${last.elapsed_s}s)`;
+      document.getElementById('trainEpochLog').textContent = hist.map(h =>
+        `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Train Acc: ${h.train_acc}% | DDoS Recall: ${h.ddos_acc}%`
+      ).join('\n');
+    }
+
+    function renderXaiResult(res) {
+      document.getElementById('xFidP').textContent = res.fidelity_plus.toFixed(3);
+      document.getElementById('xFidM').textContent = res.fidelity_minus.toFixed(3);
+      document.getElementById('xSpar').textContent = res.sparsity.toFixed(1) + '%';
+      document.getElementById('xLat').textContent = res.edge_latency_ms.toFixed(1) + ' ms';
+
+      const cs = document.getElementById('cloudSentBadge');
+      cs.className = res.cloud_sent ? 'badge bg-success' : 'badge bg-warning text-dark';
+      cs.textContent = res.cloud_sent ? 'Đã đẩy lên Cloud SOC (:8000)' : 'Chỉ lưu cục bộ';
+
+      document.getElementById('anonJsonPreview').textContent = JSON.stringify(res.cloud_payload, null, 2);
+
+      // Draw local graph with REAL IPs for local administrator
+      const sg = res.local_subgraph;
+      if (!sg || !sg.nodes) return;
+      const nodes = sg.nodes.map(n => {
+        const hi = n.importance >= 0.55;
+        return {
+          id: n.id,
+          label: n.label,
+          shape: 'dot',
+          size: hi ? 22 : 14,
+          color: { background: hi ? '#ef4444' : '#0284c7', border: hi ? '#fecaca' : '#7dd3fc' },
+          font: { color: '#f8fafc', size: 11, face: 'Consolas, monospace' }
+        };
+      });
+      const edges = (sg.edges || []).map(e => {
+        const hi = e.weight >= 0.55;
+        return {
+          from: e.from,
+          to: e.to,
+          label: `w=${e.weight.toFixed(2)} (${e.flows}f)`,
+          arrows: 'to',
+          width: hi ? 3.4 : 1.2,
+          color: { color: hi ? '#ef4444' : 'rgba(148,163,184,0.4)' },
+          font: { color: '#e2e8f0', size: 10, strokeWidth: 2, strokeColor: '#070c18' },
+          smooth: { type: 'curvedCW', roundness: 0.14 }
+        };
+      });
+      const container = document.getElementById('localVisCanvas');
+      if (localVis) localVis.destroy();
+      localVis = new vis.Network(
+        container,
+        { nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) },
+        { physics: { stabilization: { iterations: 100 } } }
+      );
+    }
+
+    async function initModel() {
+      const r = await fetch('/api/init_model', { method: 'POST' });
+      const d = await r.json();
+      if (r.ok) notify(`Đã nạp Global Model ${d.model_version} thành công!`, 'text-bg-primary');
+      else notify(d.detail || 'Lỗi nạp Model', 'text-bg-danger');
+    }
+
+    async function initDataset() {
+      const r = await fetch('/api/init_dataset', { method: 'POST' });
+      const d = await r.json();
+      if (r.ok) notify(`Đã nạp ${d.dataset_summary.total_graphs} đồ thị cục bộ tại Pod biên!`, 'text-bg-success');
+      else notify(d.detail || 'Lỗi nạp Đồ thị', 'text-bg-danger');
+    }
+
+    async function simulateTraffic(t) {
+      const r = await fetch(`/api/simulate/${t}`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) {
+        notify(d.detail || 'Lỗi mô phỏng', 'text-bg-danger');
+        return;
+      }
+      const cls = d.detection.is_zero_day_anomaly ? 'text-bg-danger' : 'text-bg-info';
+      notify(`Kết quả dự đoán: ${d.detection.predicted_class} (${d.detection.confidence_pct}%)`, cls);
+    }
+
+    async function isolateIp(ip) {
+      const r = await fetch('/api/isolate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip })
+      });
+      const d = await r.json();
+      if (r.ok) notify(d.message, 'text-bg-danger');
+      else notify(d.detail || 'Không thể chặn IP này', 'text-bg-warning');
+    }
+
+    async function unblockIp(ip) {
+      const r = await fetch('/api/unblock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip })
+      });
+      const d = await r.json();
+      if (r.ok) notify(d.message, 'text-bg-success');
+      else notify(d.detail || 'Lỗi gỡ chặn', 'text-bg-warning');
+    }
+
+    function isolateIpManual() {
+      const v = document.getElementById('manualIpInput').value.trim();
+      if (v) isolateIp(v);
+    }
+
+    function unblockIpManual() {
+      const v = document.getElementById('manualIpInput').value.trim();
+      if (v) unblockIp(v);
+    }
+
+    async function refreshIptables() {
+      const r = await fetch('/api/iptables');
+      const d = await r.json();
+      document.getElementById('iptablesTerminal').textContent = d.output;
+    }
+
+    async function startLocalTrain() {
+      const btn = document.getElementById('btnLocalTrain');
+      btn.disabled = true;
+      epochChart.data.labels = [];
+      epochChart.data.datasets.forEach(ds => ds.data = []);
+      epochChart.update();
+      document.getElementById('trainEpochLog').textContent = 'Đang khởi tạo DataLoader cục bộ & chuẩn bị Fine-tune 6 Epochs tại Pod biên...';
+      try {
+        const r = await fetch('/api/local_train', { method: 'POST' });
+        const d = await r.json();
+        if (!r.ok) notify(d.detail || 'Lỗi huấn luyện', 'text-bg-danger');
+        else notify('Local Fine-tune hoàn tất! Đã học thành công lớp mới DDoS ngay tại Pod biên!', 'text-bg-success');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function sendWeights() {
+      const btn = document.getElementById('btnSendWeights');
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/send_weights', { method: 'POST' });
+        const d = await r.json();
+        if (r.ok) notify(`Đã upload trọng số (${d.weight_size_kb} KB) lên Cloud Server!`, 'text-bg-primary');
+        else notify(d.detail || 'Lỗi gửi trọng số', 'text-bg-danger');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function manualReloadModel() {
+      const r = await fetch('/api/reload_model', { method: 'POST' });
+      const d = await r.json();
+      if (r.ok) notify(`Đã Hot-Reload Global Model ${d.model_version}!`, 'text-bg-success');
+      else notify(d.detail || 'Lỗi tải model', 'text-bg-danger');
+    }
+
+    async function runXai(method) {
+      document.getElementById('btnXaiRollout').disabled = true;
+      document.getElementById('btnXaiGnn').disabled = true;
+      notify(`Đang chạy ${method === 'gnn_explainer' ? 'GNNExplainer (60 epochs)' : 'Attention Rollout'} trên CPU 500m của Pod biên...`, 'text-bg-warning');
+      try {
+        const r = await fetch('/api/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method, send_to_cloud: true })
+        });
+        const d = await r.json();
+        if (!r.ok) notify(d.detail || 'Lỗi chạy XAI', 'text-bg-danger');
+        else notify(`XAI hoàn tất trong ${d.edge_latency_ms} ms & đã gửi gói cảnh báo ẩn danh lên Cloud!`, 'text-bg-success');
+      } finally {
+        document.getElementById('btnXaiRollout').disabled = false;
+        document.getElementById('btnXaiGnn').disabled = false;
+      }
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const b = document.getElementById('wsStatus');
+      ws.onopen = () => { b.className = 'badge bg-success ms-2'; b.textContent = 'WS Live'; };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'heartbeat') {
+          document.getElementById('hdrPkts').textContent = msg.total_packets;
+          document.getElementById('hdrPps').textContent = msg.pps;
+          return;
+        }
+        if (msg.type === 'train_epoch' && msg.epoch_data) {
+          const h = msg.epoch_data;
+          epochChart.data.labels.push(`Epoch ${h.epoch}`);
+          epochChart.data.datasets[0].data.push(h.loss);
+          epochChart.data.datasets[1].data.push(h.train_acc);
+          epochChart.data.datasets[2].data.push(h.ddos_acc);
+          epochChart.update();
+          document.getElementById('epochStatusText').textContent =
+            `Đang train tại ${h.pod_hostname}: Epoch ${h.epoch}/6 | Loss=${h.loss} | DDoS Acc=${h.ddos_acc}%`;
+          const logEl = document.getElementById('trainEpochLog');
+          const line = `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Train Acc: ${h.train_acc}% | DDoS Recall: ${h.ddos_acc}%`;
+          logEl.textContent = logEl.textContent.startsWith('Đang khởi tạo') ? line : (logEl.textContent + '\n' + line);
+          logEl.scrollTop = logEl.scrollHeight;
+          if (msg.telemetry) {
+            document.getElementById('telRss').textContent = `${msg.telemetry.rss_memory_mb} MB`;
+          }
+          return;
+        }
+        if (msg.state) renderState(msg.state);
+        if (msg.type === 'live_attack_detected') {
+          notify(`Phát hiện luồng Flood thực tế từ Kali (${msg.detection.suspect_ip})!`, 'text-bg-danger');
+        } else if (msg.type === 'model_reloaded') {
+          notify(`Đã tự động Hot-Reload Global Model ${msg.model_version} từ Cloud Server!`, 'text-bg-success');
+        }
+      };
+      ws.onclose = () => {
+        b.className = 'badge bg-danger ms-2';
+        b.textContent = 'Reconnecting...';
+        setTimeout(connectWS, 2000);
+      };
+    }
+
+    window.addEventListener('DOMContentLoaded', async () => {
+      initEdgeCharts();
+      try {
+        const r = await fetch('/api/state');
+        renderState(await r.json());
+      } catch (e) {}
+      connectWS();
+    });
+  </script>
+</body>
+</html>

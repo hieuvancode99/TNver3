@@ -1,0 +1,19 @@
+# Python & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+
+# Archive backups & IDE local state
+*.zip
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime generated weights during demo (keep original Colab v1 files)
+data/global_model_v2.pth
+data/client_*_uploaded.pth

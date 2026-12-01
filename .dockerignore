@@ -1,0 +1,10 @@
+*.zip
+*.ipynb
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.vscode/
+implementation_plan.md
+data/global_model_v2.pth
+data/client_*_uploaded.pth

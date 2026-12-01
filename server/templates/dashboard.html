@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="vi" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud SOC & FL Coordinator | Federated GAT + XAI</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg-deep: #070d19;
+      --bg-card: #0f172a;
+      --bg-card-alt: #131e35;
+      --border-subtle: #1e293b;
+      --accent-cyan: #38bdf8;
+      --accent-emerald: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-crimson: #ef4444;
+      --text-muted-soc: #94a3b8;
+    }
+    body {
+      background-color: var(--bg-deep);
+      color: #e2e8f0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      min-height: 100vh;
+    }
+    .soc-navbar {
+      background: linear-gradient(90deg, #091224 0%, #0f1d38 50%, #091224 100%);
+      border-bottom: 1px solid #1e3a5f;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+    }
+    .soc-card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    }
+    .soc-card-header {
+      background-color: rgba(30, 41, 59, 0.45);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 0.7rem 1rem;
+      border-top-left-radius: 12px;
+      border-top-right-radius: 12px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      letter-spacing: 0.2px;
+    }
+    .mono {
+      font-family: 'Cascadia Code', 'Consolas', monospace;
+    }
+    .pod-node {
+      background: var(--bg-card-alt);
+      border: 1px solid #263554;
+      border-radius: 10px;
+      padding: 0.75rem 0.95rem;
+      transition: all 0.25s ease;
+      position: relative;
+    }
+    .pod-node.pod-server {
+      border-color: #0284c7;
+      background: linear-gradient(180deg, rgba(2,132,199,0.12), rgba(15,23,42,0.95));
+    }
+    .pod-node.pod-training {
+      border-color: var(--accent-amber) !important;
+      box-shadow: 0 0 18px rgba(245, 158, 11, 0.45);
+      animation: pulseTraining 1.3s infinite alternate;
+    }
+    @keyframes pulseTraining {
+      from { box-shadow: 0 0 8px rgba(245, 158, 11, 0.25); }
+      to { box-shadow: 0 0 22px rgba(245, 158, 11, 0.65); }
+    }
+    .version-pill {
+      font-size: 1.05rem;
+      padding: 0.35rem 0.85rem;
+      border-radius: 8px;
+      font-weight: 700;
+    }
+    .alert-feed-container {
+      max-height: 455px;
+      overflow-y: auto;
+    }
+    .alert-item {
+      background-color: #131c31;
+      border: 1px solid #1f2d4a;
+      border-left: 4px solid #38bdf8;
+      border-radius: 8px;
+      padding: 0.65rem 0.8rem;
+      margin-bottom: 0.55rem;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .alert-item:hover {
+      background-color: #192642;
+      transform: translateX(2px);
+    }
+    .alert-item.active-alert {
+      background-color: #1e2f52;
+      border-color: #60a5fa;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+    }
+    .alert-item.cls-DDoS { border-left-color: #ef4444; }
+    .alert-item.cls-DoS { border-left-color: #f97316; }
+    .alert-item.cls-Reconnaissance { border-left-color: #eab308; }
+    .alert-item.cls-Normal { border-left-color: #10b981; }
+    #subgraphCanvas {
+      width: 100%;
+      height: 360px;
+      background: radial-gradient(circle at center, #0d162a 0%, #070c18 100%);
+      border-radius: 8px;
+      border: 1px solid #1e293b;
+    }
+    .metric-box {
+      background: #111b30;
+      border: 1px solid #223252;
+      border-radius: 8px;
+      padding: 0.55rem 0.65rem;
+      text-align: center;
+    }
+    .metric-box .label {
+      font-size: 0.74rem;
+      color: var(--text-muted-soc);
+      text-transform: uppercase;
+    }
+    .metric-box .val {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+    .privacy-banner {
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #6ee7b7;
+      border-radius: 8px;
+      padding: 0.45rem 0.75rem;
+      font-size: 0.8rem;
+    }
+    .log-box {
+      max-height: 115px;
+      overflow-y: auto;
+      font-size: 0.78rem;
+      background: #080e1c;
+      border: 1px solid #19253f;
+      border-radius: 6px;
+      padding: 0.45rem 0.65rem;
+    }
+  </style>
+</head>
+<body>
+  <!-- Top SOC Navbar -->
+  <nav class="soc-navbar py-2 px-3 mb-3">
+    <div class="container-fluid d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div class="d-flex align-items-center gap-3">
+        <span class="fs-4 text-info"><i class="bi bi-shield-lock-fill"></i></span>
+        <div>
+          <div class="fw-bold fs-6 text-white">
+            CLOUD SOC &amp; FEDERATED GAT COORDINATOR
+            <span id="wsBadge" class="badge bg-secondary ms-2" style="font-size:0.7rem;">WS Connecting...</span>
+          </div>
+          <div class="text-secondary" style="font-size:0.78rem;">
+            Khung Học liên kết có khả năng giải thích (Federated GATv2 + XAI) cho phát hiện tấn công mạng IoT đa miền
+          </div>
+        </div>
+      </div>
+
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <a href="http://localhost:8001" target="_blank" class="btn btn-sm btn-outline-info">
+          <i class="bi bi-house-gear-fill me-1"></i>Mở Client 1 (:8001)
+        </a>
+        <a href="http://localhost:8002" target="_blank" class="btn btn-sm btn-outline-warning">
+          <i class="bi bi-building-fill-gear me-1"></i>Mở Client 2 (:8002)
+        </a>
+        <button id="btnDistributeModel" onclick="distributeModel()" class="btn btn-sm btn-primary fw-semibold">
+          <i class="bi bi-cloud-arrow-down-fill me-1"></i>1. Phát Global Model xuống 2 Client
+        </button>
+        <button id="btnBootstrapAll" onclick="bootstrapAll()" class="btn btn-sm btn-success fw-semibold">
+          <i class="bi bi-lightning-charge-fill me-1"></i>1-Click Khởi tạo Nhanh Toàn bộ
+        </button>
+        <div class="btn-group">
+          <button onclick="resetDemo('standby')" class="btn btn-sm btn-outline-secondary" title="Đưa 2 Client về trạng thái Chờ khởi tạo ban đầu">
+            <i class="bi bi-arrow-counterclockwise"></i> Reset Standby
+          </button>
+          <button onclick="resetDemo('v1')" class="btn btn-sm btn-outline-secondary" title="Khôi phục nhanh về Global Model v1">
+            Reset v1
+          </button>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <div class="container-fluid px-3 pb-4">
+    <!-- Live 3-Pod Kubernetes Architecture & Training Locator -->
+    <div class="soc-card mb-3 p-3">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <div class="fw-semibold text-info small text-uppercase">
+          <i class="bi bi-diagram-3-fill me-1"></i>Sơ đồ Trạng thái Thực thi 3 Pod Kubernetes &amp; Định vị Huấn luyện (Live Telemetry)
+        </div>
+        <div class="small text-secondary">
+          <span class="badge bg-dark border border-success text-success mono">
+            <i class="bi bi-lock-fill me-1"></i>Dữ liệu thô Cloud nhận: 0 Bytes (100% On-Edge Privacy)
+          </span>
+        </div>
+      </div>
+
+      <div class="row g-3 align-items-stretch">
+        <!-- Pod Client 1 -->
+        <div class="col-lg-4">
+          <div id="podCard1" class="pod-node h-100">
+            <div class="d-flex justify-content-between align-items-start">
+              <div>
+                <span class="badge bg-info text-dark fw-bold me-1">EDGE POD 1</span>
+                <span class="fw-bold text-white" id="c1Domain">Smart Home</span>
+              </div>
+              <span id="c1TrainBadge" class="badge bg-secondary">STANDBY</span>
+            </div>
+            <div class="mono small text-secondary mt-1">
+              Pod: <span class="text-light" id="c1Host">client-1 (chờ...)</span> | IP: <span id="c1Ip">N/A</span>
+            </div>
+            <div class="mono small text-secondary">
+              Giới hạn K8s: <span class="text-info" id="c1Limits">CPU 500m | RAM 1024 MiB</span> | NodePort: <span class="text-warning">:30001</span>
+            </div>
+            <div class="d-flex flex-wrap gap-2 mt-2 small">
+              <span id="c1ModelBadge" class="badge bg-dark border border-secondary">Model: Chưa nạp</span>
+              <span id="c1DataBadge" class="badge bg-dark border border-secondary">Đồ thị cục bộ: Chưa nạp</span>
+              <span class="badge bg-dark border border-success text-success">Raw Sent: 0 B</span>
+            </div>
+            <div id="c1TrainProgressBox" class="mt-2 p-2 rounded bg-warning bg-opacity-10 border border-warning d-none small">
+              <div class="fw-bold text-warning">
+                <i class="bi bi-cpu-fill me-1"></i>ĐANG TRAIN CỤC BỘ TẠI POD EDGE 1!
+              </div>
+              <div class="mono text-light" id="c1TrainDetail">Epoch 1/5 | Loss: -- | Acc: --</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pod Cloud Server -->
+        <div class="col-lg-4">
+          <div class="pod-node pod-server h-100 text-center d-flex flex-column justify-content-center">
+            <div>
+              <span class="badge bg-primary fw-bold mb-1">CLOUD SERVER POD (FL COORDINATOR)</span>
+              <div class="fw-bold text-white fs-6">Global Aggregator &amp; Cloud XAI SOC</div>
+              <div class="mono small text-info mt-1">
+                Pod: <span id="srvHost">fl-server</span> | IP: <span id="srvIp">--</span> | Port: 8000
+              </div>
+            </div>
+            <div class="mt-2 small text-light opacity-75">
+              <i class="bi bi-info-circle me-1"></i>Cloud <strong>KHÔNG</strong> huấn luyện dữ liệu thô — chỉ phát mô hình toàn cục, cộng gộp ma trận trọng số <code>FedAvg</code> và hiển thị Subgraph đã ẩn danh.
+            </div>
+          </div>
+        </div>
+
+        <!-- Pod Client 2 -->
+        <div class="col-lg-4">
+          <div id="podCard2" class="pod-node h-100">
+            <div class="d-flex justify-content-between align-items-start">
+              <div>
+                <span class="badge bg-warning text-dark fw-bold me-1">EDGE POD 2</span>
+                <span class="fw-bold text-white" id="c2Domain">Smart Factory</span>
+              </div>
+              <span id="c2TrainBadge" class="badge bg-secondary">STANDBY</span>
+            </div>
+            <div class="mono small text-secondary mt-1">
+              Pod: <span class="text-light" id="c2Host">client-2 (chờ...)</span> | IP: <span id="c2Ip">N/A</span>
+            </div>
+            <div class="mono small text-secondary">
+              Giới hạn K8s: <span class="text-info" id="c2Limits">CPU 500m | RAM 1024 MiB</span> | NodePort: <span class="text-warning">:30002</span>
+            </div>
+            <div class="d-flex flex-wrap gap-2 mt-2 small">
+              <span id="c2ModelBadge" class="badge bg-dark border border-secondary">Model: Chưa nạp</span>
+              <span id="c2DataBadge" class="badge bg-dark border border-secondary">Đồ thị cục bộ: Chưa nạp</span>
+              <span class="badge bg-dark border border-success text-success">Raw Sent: 0 B</span>
+            </div>
+            <div id="c2TrainProgressBox" class="mt-2 p-2 rounded bg-warning bg-opacity-10 border border-warning d-none small">
+              <div class="fw-bold text-warning">
+                <i class="bi bi-cpu-fill me-1"></i>ĐANG TRAIN CỤC BỘ TẠI POD EDGE 2!
+              </div>
+              <div class="mono text-light" id="c2TrainDetail">Epoch 1/5 | Loss: -- | Acc: --</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main 4 SOC Panels -->
+    <div class="row g-3">
+      <!-- PANEL 1: FL Coordinator Panel + Global v1 vs v2 Chart -->
+      <div class="col-xl-5">
+        <div class="soc-card h-100 d-flex flex-column">
+          <div class="soc-card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-sliders2-vertical text-info me-2"></i>1. FL COORDINATOR PANEL (QUẢN LÝ HỌC LIÊN KẾT)</span>
+            <span id="globalVersionBadge" class="version-pill bg-primary text-white mono">Global Model: v1</span>
+          </div>
+          <div class="p-3 flex-grow-1 d-flex flex-column justify-content-between">
+            <div>
+              <!-- Client Weight Upload Status -->
+              <div class="row g-2 mb-3">
+                <div class="col-6">
+                  <div class="p-2 rounded border border-secondary bg-dark bg-opacity-50 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                      <span class="fw-semibold small text-info">Client 1 (Smart Home)</span>
+                      <span id="wStatus1" class="badge bg-secondary">Chờ trọng số</span>
+                    </div>
+                    <div id="wMeta1" class="small text-secondary mono mt-1">Chưa upload .pth</div>
+                  </div>
+                </div>
+                <div class="col-6">
+                  <div class="p-2 rounded border border-secondary bg-dark bg-opacity-50 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                      <span class="fw-semibold small text-warning">Client 2 (Smart Factory)</span>
+                      <span id="wStatus2" class="badge bg-secondary">Chờ trọng số</span>
+                    </div>
+                    <div id="wMeta2" class="small text-secondary mono mt-1">Chưa upload .pth</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- FedAvg Button -->
+              <button id="btnAggregate" onclick="aggregateWeights()" class="btn btn-warning w-100 fw-bold py-2 mb-2 text-dark">
+                <i class="bi bi-layers-half me-1"></i>Tổng hợp trọng số (FedAvg Ưu tiên 85%/15%) &amp; Phát tán Hot-Reload
+              </button>
+              <div id="aggSummaryBanner" class="small text-info mono mb-2 d-none"></div>
+
+              <!-- Global Model v1 vs Current Per-Class Accuracy Chart -->
+              <div class="mt-2">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                  <span class="small fw-semibold text-light">
+                    <i class="bi bi-bar-chart-steps text-success me-1"></i>Độ chính xác 4 Lớp: Global v1 (3 lớp) vs. Global Hiện tại
+                  </span>
+                  <span id="globalOverallAcc" class="mono small text-info">Overall: --%</span>
+                </div>
+                <div style="height: 185px;">
+                  <canvas id="globalEvalChart"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <!-- Coordinator Event Log -->
+            <div class="mt-3">
+              <div class="small text-secondary mb-1"><i class="bi bi-terminal me-1"></i>Nhật ký Điều phối Học liên kết:</div>
+              <div id="eventLogBox" class="log-box mono"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 2: Real-time Alert Feed -->
+      <div class="col-xl-3">
+        <div class="soc-card h-100 d-flex flex-column">
+          <div class="soc-card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-broadcast-pin text-danger me-2"></i>2. REAL-TIME ALERT FEED</span>
+            <span id="alertCountBadge" class="badge bg-danger mono">0</span>
+          </div>
+          <div class="p-2 border-bottom border-secondary border-opacity-25 d-flex gap-1 flex-wrap">
+            <button onclick="setAlertFilter('ALL')" id="fltALL" class="btn btn-xs btn-sm btn-info fw-semibold py-0 px-2">All</button>
+            <button onclick="setAlertFilter('Smart Home')" id="fltHome" class="btn btn-xs btn-sm btn-outline-info py-0 px-2">Smart Home (D1)</button>
+            <button onclick="setAlertFilter('Smart Factory')" id="fltFactory" class="btn btn-xs btn-sm btn-outline-warning py-0 px-2">Smart Factory (D2)</button>
+          </div>
+          <div id="alertFeedList" class="p-2 alert-feed-container flex-grow-1">
+            <div class="text-center text-secondary py-5 small">
+              <i class="bi bi-radar fs-2 d-block mb-2 opacity-50"></i>
+              Đang lắng nghe cảnh báo XAI thời gian thực từ các miền IoT biên...
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 3 & 4: Subgraph XAI Viewer + Metrics & Latency Chart -->
+      <div class="col-xl-4">
+        <div class="d-flex flex-column gap-3 h-100">
+          <!-- PANEL 3: Subgraph XAI Viewer -->
+          <div class="soc-card">
+            <div class="soc-card-header d-flex justify-content-between align-items-center">
+              <span><i class="bi bi-share-fill text-warning me-2"></i>3. SUBGRAPH XAI VIEWER (VIS.JS)</span>
+              <span id="selectedAlertLabel" class="badge bg-dark border border-secondary mono">Chưa chọn cảnh báo</span>
+            </div>
+            <div class="p-2">
+              <div class="privacy-banner mb-2 d-flex align-items-center gap-2">
+                <i class="bi bi-incognito fs-5"></i>
+                <div>
+                  <strong>Bảo vệ Quyền riêng tư (Edge Anonymization):</strong> Toàn bộ IP thật của miền đã bị ẩn danh thành <code>Node_1, Node_2...</code> tại Edge Pod trước khi gửi lên Cloud.
+                </div>
+              </div>
+              <div id="subgraphCanvas"></div>
+              <div class="d-flex justify-content-between small text-secondary mt-1 px-1">
+                <span><span class="badge bg-danger me-1">&nbsp;</span>Đỉnh/Cạnh tấn công trọng số cao (&ge; 0.55)</span>
+                <span><span class="badge bg-info me-1">&nbsp;</span>Luồng IoT nền</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- PANEL 4: XAI Metrics & Edge vs Cloud Latency -->
+          <div class="soc-card flex-grow-1">
+            <div class="soc-card-header d-flex justify-content-between align-items-center">
+              <span><i class="bi bi-speedometer2 text-success me-2"></i>4. XAI METRICS &amp; EDGE vs. CLOUD LATENCY</span>
+              <span id="selectedXaiMethod" class="badge bg-info text-dark fw-semibold">--</span>
+            </div>
+            <div class="p-3">
+              <div class="row g-2 mb-3">
+                <div class="col-3">
+                  <div class="metric-box">
+                    <div class="label">Fidelity+</div>
+                    <div id="mFidPlus" class="val text-info mono">--</div>
+                  </div>
+                </div>
+                <div class="col-3">
+                  <div class="metric-box">
+                    <div class="label">Fidelity-</div>
+                    <div id="mFidMinus" class="val text-warning mono">--</div>
+                  </div>
+                </div>
+                <div class="col-3">
+                  <div class="metric-box">
+                    <div class="label">Sparsity</div>
+                    <div id="mSparsity" class="val text-success mono">--%</div>
+                  </div>
+                </div>
+                <div class="col-3">
+                  <div class="metric-box">
+                    <div class="label">Edge Latency</div>
+                    <div id="mEdgeLat" class="val text-danger mono">-- ms</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="small fw-semibold text-light mb-1">
+                So sánh Latency Trung bình (ms, thang Log): Edge Pod (CPU 500m) vs. Cloud (GPU T4)
+              </div>
+              <div style="height: 175px;">
+                <canvas id="latencyCompareChart"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notice -->
+  <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 9999">
+    <div id="socToast" class="toast align-items-center text-bg-info border-0" role="alert">
+      <div class="d-flex">
+        <div id="socToastMsg" class="toast-body fw-semibold text-dark">Thông báo</div>
+        <button type="button" class="btn-close me-2 m-auto" data-bs-dismiss="toast"></button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script>
+    let allAlerts = [];
+    let currentFilter = 'ALL';
+    let selectedAlertId = null;
+    let visNetwork = null;
+    let globalEvalChart = null;
+    let latencyChart = null;
+
+    function showToast(msg, bgClass = 'text-bg-info') {
+      const el = document.getElementById('socToast');
+      el.className = `toast align-items-center border-0 ${bgClass}`;
+      document.getElementById('socToastMsg').textContent = msg;
+      new bootstrap.Toast(el, { delay: 3800 }).show();
+    }
+
+    function initCharts() {
+      const ctxEval = document.getElementById('globalEvalChart').getContext('2d');
+      globalEvalChart = new Chart(ctxEval, {
+        type: 'bar',
+        data: {
+          labels: ['Normal', 'DDoS (Zero-Day)', 'DoS', 'Reconnaissance'],
+          datasets: [
+            {
+              label: 'Global Model v1 (Nền 3 lớp)',
+              data: [0, 0, 0, 0],
+              backgroundColor: 'rgba(56, 189, 248, 0.55)',
+              borderColor: '#38bdf8',
+              borderWidth: 1.5,
+              borderRadius: 4
+            },
+            {
+              label: 'Global Model Hiện tại (v1/v2)',
+              data: [0, 0, 0, 0],
+              backgroundColor: 'rgba(16, 185, 129, 0.75)',
+              borderColor: '#10b981',
+              borderWidth: 1.5,
+              borderRadius: 4
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: {
+              beginAtZero: true,
+              max: 105,
+              ticks: { color: '#94a3b8', callback: v => v + '%' },
+              grid: { color: 'rgba(148, 163, 184, 0.12)' }
+            },
+            x: {
+              ticks: { color: '#cbd5e1', font: { size: 11 } },
+              grid: { display: false }
+            }
+          },
+          plugins: {
+            legend: { labels: { color: '#e2e8f0', boxWidth: 12, font: { size: 11 } } }
+          }
+        }
+      });
+
+      const ctxLat = document.getElementById('latencyCompareChart').getContext('2d');
+      latencyChart = new Chart(ctxLat, {
+        type: 'bar',
+        data: {
+          labels: ['GNNExplainer', 'Attention Rollout'],
+          datasets: [
+            {
+              label: 'Cloud GPU (T4 Benchmark CSV)',
+              data: [2189.72, 4.64],
+              backgroundColor: 'rgba(99, 102, 241, 0.7)',
+              borderColor: '#818cf8',
+              borderWidth: 1.5,
+              borderRadius: 4
+            },
+            {
+              label: 'Edge Pod (CPU 500m - Thực tế)',
+              data: [0, 0],
+              backgroundColor: 'rgba(245, 158, 11, 0.8)',
+              borderColor: '#fbbf24',
+              borderWidth: 1.5,
+              borderRadius: 4
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: {
+              type: 'logarithmic',
+              min: 0.5,
+              ticks: {
+                color: '#94a3b8',
+                callback: function(value) {
+                  if ([1, 5, 10, 50, 100, 500, 1000, 3000, 5000].includes(value)) return value + ' ms';
+                  return null;
+                }
+              },
+              grid: { color: 'rgba(148, 163, 184, 0.12)' }
+            },
+            x: {
+              ticks: { color: '#e2e8f0', font: { weight: '600' } },
+              grid: { display: false }
+            }
+          },
+          plugins: {
+            legend: { labels: { color: '#e2e8f0', boxWidth: 12, font: { size: 11 } } },
+            tooltip: {
+              callbacks: {
+                label: ctx => `${ctx.dataset.label}: ${ctx.raw ? Number(ctx.raw).toFixed(2) + ' ms' : 'Chưa đo (chạy XAI tại Client)'}`
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function updatePodCard(cid, cData) {
+      const card = document.getElementById(`podCard${cid}`);
+      document.getElementById(`c${cid}Domain`).textContent = cData.domain_name;
+      document.getElementById(`c${cid}Host`).textContent = cData.pod_hostname;
+      document.getElementById(`c${cid}Ip`).textContent = cData.pod_ip;
+      document.getElementById(`c${cid}Limits`).textContent = `CPU ${cData.cpu_limit} | RAM ${cData.mem_limit}`;
+
+      const mBadge = document.getElementById(`c${cid}ModelBadge`);
+      if (cData.model_loaded) {
+        mBadge.className = 'badge bg-primary bg-opacity-25 border border-primary text-info mono';
+        mBadge.textContent = `Model: ${cData.current_model_version} (Đã nạp)`;
+      } else {
+        mBadge.className = 'badge bg-dark border border-secondary text-secondary';
+        mBadge.textContent = 'Model: Chưa nạp';
+      }
+
+      const dBadge = document.getElementById(`c${cid}DataBadge`);
+      if (cData.dataset_loaded) {
+        const totalG = cData.dataset_summary?.total_graphs || 400;
+        dBadge.className = 'badge bg-success bg-opacity-25 border border-success text-success mono';
+        dBadge.textContent = `Đồ thị cục bộ: ${totalG} mẫu`;
+      } else {
+        dBadge.className = 'badge bg-dark border border-secondary text-secondary';
+        dBadge.textContent = 'Đồ thị cục bộ: Chưa nạp';
+      }
+
+      const tBadge = document.getElementById(`c${cid}TrainBadge`);
+      const tBox = document.getElementById(`c${cid}TrainProgressBox`);
+      if (cData.training_state === 'TRAINING') {
+        card.classList.add('pod-training');
+        tBadge.className = 'badge bg-warning text-dark fw-bold';
+        tBadge.textContent = `TRAINING EPOCH ${cData.current_epoch}/${cData.total_epochs}`;
+        tBox.classList.remove('d-none');
+        document.getElementById(`c${cid}TrainDetail`).textContent =
+          `Epoch ${cData.current_epoch}/${cData.total_epochs} | Loss: ${cData.last_loss ?? '--'} | Acc: ${cData.last_acc ? cData.last_acc + '%' : '--'} | RAM: ${cData.rss_memory_mb || '--'} MB`;
+      } else {
+        card.classList.remove('pod-training');
+        tBox.classList.add('d-none');
+        if (cData.model_loaded && cData.dataset_loaded) {
+          tBadge.className = 'badge bg-success';
+          tBadge.textContent = 'READY (ONLINE)';
+        } else if (cData.online) {
+          tBadge.className = 'badge bg-secondary';
+          tBadge.textContent = 'STANDBY (Chờ nạp)';
+        } else {
+          tBadge.className = 'badge bg-dark border border-secondary';
+          tBadge.textContent = 'STANDBY';
+        }
+      }
+
+      // Weight upload status in Panel 1
+      const wStatus = document.getElementById(`wStatus${cid}`);
+      const wMeta = document.getElementById(`wMeta${cid}`);
+      if (cData.weights_uploaded) {
+        if (cData.has_new_class) {
+          wStatus.className = 'badge bg-danger';
+          wStatus.textContent = 'Lớp mới DDoS (85%)';
+        } else {
+          wStatus.className = 'badge bg-success';
+          wStatus.textContent = 'Đã nhận .pth';
+        }
+        wMeta.textContent = `${cData.weight_size_kb} KB lúc ${cData.upload_time} (Raw: 0B)`;
+      } else {
+        wStatus.className = 'badge bg-secondary';
+        wStatus.textContent = 'Chờ trọng số';
+        wMeta.textContent = `Phiên bản hiện tại: ${cData.current_model_version}`;
+      }
+    }
+
+    function applyState(st) {
+      if (!st) return;
+      document.getElementById('srvHost').textContent = st.server_pod?.pod_hostname || 'fl-server';
+      document.getElementById('srvIp').textContent = st.server_pod?.pod_ip || '--';
+
+      const verBadge = document.getElementById('globalVersionBadge');
+      verBadge.textContent = `Global Model: ${st.model_version}`;
+      verBadge.className = st.model_version === 'v1'
+        ? 'version-pill bg-primary text-white mono'
+        : 'version-pill bg-success text-white mono';
+
+      if (st.clients?.['1']) updatePodCard('1', st.clients['1']);
+      if (st.clients?.['2']) updatePodCard('2', st.clients['2']);
+
+      if (st.last_aggregation_info) {
+        const b = document.getElementById('aggSummaryBanner');
+        b.classList.remove('d-none');
+        b.textContent = `[${st.last_aggregation_info.timestamp}] ${st.last_aggregation_info.strategy} -> ${st.last_aggregation_info.new_version}`;
+      }
+
+      // Update Global v1 vs Current chart
+      if (globalEvalChart && st.global_eval_v1 && st.global_eval_current) {
+        const classes = ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
+        globalEvalChart.data.datasets[0].data = classes.map(c => st.global_eval_v1.per_class_acc[c] || 0);
+        globalEvalChart.data.datasets[1].label = `Global Model ${st.model_version} (Hiện tại)`;
+        globalEvalChart.data.datasets[1].data = classes.map(c => st.global_eval_current.per_class_acc[c] || 0);
+        globalEvalChart.update();
+        document.getElementById('globalOverallAcc').textContent =
+          `Overall ${st.model_version}: ${st.global_eval_current.overall_acc}%`;
+      }
+
+      // Update Cloud vs Edge Latency Chart
+      if (latencyChart && st.cloud_benchmark) {
+        const cloudGnn = st.cloud_benchmark['GNNExplainer']?.latency_ms || 2189.72;
+        const cloudAtt = st.cloud_benchmark['Attention Rollout']?.latency_ms || 4.64;
+        const edgeGnn = st.edge_latency_avg?.['GNNExplainer'] || null;
+        const edgeAtt = st.edge_latency_avg?.['Attention Rollout'] || null;
+        latencyChart.data.datasets[0].data = [cloudGnn, cloudAtt];
+        latencyChart.data.datasets[1].data = [edgeGnn, edgeAtt];
+        latencyChart.update();
+      }
+
+      // Event logs
+      if (st.events_log) {
+        const box = document.getElementById('eventLogBox');
+        box.innerHTML = st.events_log
+          .map(e => `<div><span class="text-info">[${e.time}]</span> ${e.message}</div>`)
+          .join('');
+      }
+
+      // Alerts
+      if (Array.isArray(st.alerts)) {
+        allAlerts = st.alerts;
+        document.getElementById('alertCountBadge').textContent = allAlerts.length;
+        renderAlertFeed();
+        if (!selectedAlertId && allAlerts.length > 0) {
+          selectAlert(allAlerts[0].alert_id);
+        }
+      }
+    }
+
+    function setAlertFilter(flt) {
+      currentFilter = flt;
+      document.getElementById('fltALL').className = flt === 'ALL' ? 'btn btn-sm btn-info fw-semibold py-0 px-2' : 'btn btn-sm btn-outline-info py-0 px-2';
+      document.getElementById('fltHome').className = flt === 'Smart Home' ? 'btn btn-sm btn-info fw-semibold py-0 px-2' : 'btn btn-sm btn-outline-info py-0 px-2';
+      document.getElementById('fltFactory').className = flt === 'Smart Factory' ? 'btn btn-sm btn-warning text-dark fw-semibold py-0 px-2' : 'btn btn-sm btn-outline-warning py-0 px-2';
+      renderAlertFeed();
+    }
+
+    function badgeForClass(cls) {
+      if (cls === 'DDoS') return 'bg-danger';
+      if (cls === 'DoS') return 'bg-warning text-dark';
+      if (cls === 'Reconnaissance') return 'bg-info text-dark';
+      return 'bg-success';
+    }
+
+    function renderAlertFeed() {
+      const container = document.getElementById('alertFeedList');
+      const filtered = currentFilter === 'ALL'
+        ? allAlerts
+        : allAlerts.filter(a => a.domain.toLowerCase().includes(currentFilter.toLowerCase()));
+
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="text-center text-secondary py-5 small">Chưa có cảnh báo nào cho bộ lọc <strong>${currentFilter}</strong>.</div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map(a => {
+        const activeCls = a.alert_id === selectedAlertId ? 'active-alert' : '';
+        return `
+          <div class="alert-item cls-${a.predicted_class} ${activeCls}" onclick="selectAlert('${a.alert_id}')">
+            <div class="d-flex justify-content-between align-items-center">
+              <span class="badge ${badgeForClass(a.predicted_class)}">${a.predicted_class} (${(a.confidence * 100).toFixed(1)}%)</span>
+              <span class="mono small text-secondary">${a.timestamp}</span>
+            </div>
+            <div class="fw-semibold small text-white mt-1">
+              <i class="bi bi-hdd-network me-1 text-info"></i>${a.domain} <span class="text-secondary">(Model ${a.model_version})</span>
+            </div>
+            <div class="d-flex justify-content-between align-items-center mt-1 small text-secondary mono">
+              <span>${a.xai_method}</span>
+              <span class="text-warning">${a.edge_latency_ms.toFixed(1)} ms</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function selectAlert(alertId) {
+      selectedAlertId = alertId;
+      const alertObj = allAlerts.find(a => a.alert_id === alertId);
+      renderAlertFeed();
+      if (!alertObj) return;
+
+      document.getElementById('selectedAlertLabel').textContent = `${alertObj.alert_id} | ${alertObj.domain}`;
+      document.getElementById('selectedXaiMethod').textContent = alertObj.xai_method;
+      document.getElementById('mFidPlus').textContent = alertObj.fidelity_plus.toFixed(3);
+      document.getElementById('mFidMinus').textContent = alertObj.fidelity_minus.toFixed(3);
+      document.getElementById('mSparsity').textContent = alertObj.sparsity.toFixed(1) + '%';
+      document.getElementById('mEdgeLat').textContent = alertObj.edge_latency_ms.toFixed(1) + ' ms';
+
+      drawAnonymizedSubgraph(alertObj.anonymized_subgraph);
+    }
+
+    function drawAnonymizedSubgraph(subgraph) {
+      const container = document.getElementById('subgraphCanvas');
+      if (!subgraph || !subgraph.nodes) return;
+
+      const nodes = subgraph.nodes.map(n => {
+        const hi = n.importance >= 0.55;
+        return {
+          id: n.id,
+          label: `${n.label}\n(imp=${n.importance.toFixed(2)})`,
+          shape: 'dot',
+          size: hi ? 23 : 15,
+          color: {
+            background: hi ? '#ef4444' : '#0ea5e9',
+            border: hi ? '#fca5a5' : '#7dd3fc',
+            highlight: { background: '#f97316', border: '#ffffff' }
+          },
+          font: { color: '#f8fafc', size: 12, face: 'Consolas, monospace' },
+          shadow: hi ? { enabled: true, color: 'rgba(239,68,68,0.65)', size: 14 } : false
+        };
+      });
+
+      const edges = (subgraph.edges || []).map(e => {
+        const hi = e.weight >= 0.55;
+        return {
+          from: e.from,
+          to: e.to,
+          label: `w=${e.weight.toFixed(2)} (${e.flows}f)`,
+          arrows: 'to',
+          width: hi ? 3.6 : 1.3,
+          color: { color: hi ? '#ef4444' : 'rgba(148,163,184,0.45)', highlight: '#fbbf24' },
+          font: { color: hi ? '#fecaca' : '#94a3b8', size: 10, strokeWidth: 2, strokeColor: '#090f1d' },
+          smooth: { type: 'curvedCW', roundness: 0.14 }
+        };
+      });
+
+      const data = { nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) };
+      const options = {
+        physics: {
+          stabilization: { iterations: 120 },
+          barnesHut: { gravitationalConstant: -2600, springLength: 120 }
+        },
+        interaction: { hover: true, tooltipDelay: 120 }
+      };
+      if (visNetwork) visNetwork.destroy();
+      visNetwork = new vis.Network(container, data, options);
+    }
+
+    async function distributeModel() {
+      const btn = document.getElementById('btnDistributeModel');
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/distribute_model', { method: 'POST' });
+        const d = await r.json();
+        showToast(`Đã phát tán Global Model ${d.model_version} xuống cả 2 Pod Client!`, 'text-bg-primary');
+      } catch (e) {
+        showToast('Lỗi kết nối khi phát tán Model: ' + e, 'text-bg-danger');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function bootstrapAll() {
+      const btn = document.getElementById('btnBootstrapAll');
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/bootstrap_all', { method: 'POST' });
+        await r.json();
+        showToast('1-Click Khởi tạo thành công: Model v1 & Đồ thị cục bộ đã sẵn sàng trên 2 Client!', 'text-bg-success');
+      } catch (e) {
+        showToast('Lỗi khởi tạo: ' + e, 'text-bg-danger');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function aggregateWeights() {
+      const btn = document.getElementById('btnAggregate');
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/aggregate', { method: 'POST' });
+        const d = await r.json();
+        if (!r.ok) {
+          showToast(d.detail || 'Chưa thể tổng hợp trọng số', 'text-bg-danger');
+          return;
+        }
+        showToast(`Đã tổng hợp Global Model ${d.model_version} & tự động Hot-Reload cho 2 Client!`, 'text-bg-success');
+      } catch (e) {
+        showToast('Lỗi khi tổng hợp FedAvg: ' + e, 'text-bg-danger');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function resetDemo(mode) {
+      try {
+        await fetch('/api/reset_demo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode })
+        });
+        selectedAlertId = null;
+        showToast(`Đã reset hệ thống về chế độ ${mode.toUpperCase()}!`, 'text-bg-secondary');
+      } catch (e) {
+        showToast('Lỗi reset: ' + e, 'text-bg-danger');
+      }
+    }
+
+    function connectWebSocket() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const badge = document.getElementById('wsBadge');
+
+      ws.onopen = () => {
+        badge.className = 'badge bg-success ms-2';
+        badge.textContent = 'WS Live';
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.state) applyState(msg.state);
+        if (msg.type === 'new_alert' && msg.alert) {
+          selectAlert(msg.alert.alert_id);
+          showToast(`Cảnh báo XAI mới từ ${msg.alert.domain}: ${msg.alert.predicted_class}`, 'text-bg-danger');
+        } else if (msg.type === 'weights_uploaded') {
+          showToast(`Đã nhận trọng số .pth từ Client ${msg.client_id}!`, 'text-bg-warning');
+        } else if (msg.type === 'aggregation_complete') {
+          showToast(`FedAvg hoàn tất -> Global Model ${msg.model_version}!`, 'text-bg-success');
+        }
+      };
+      ws.onclose = () => {
+        badge.className = 'badge bg-danger ms-2';
+        badge.textContent = 'WS Reconnecting...';
+        setTimeout(connectWebSocket, 2000);
+      };
+    }
+
+    window.addEventListener('DOMContentLoaded', async () => {
+      initCharts();
+      try {
+        const r = await fetch('/api/state');
+        const st = await r.json();
+        applyState(st);
+      } catch (e) {}
+      connectWebSocket();
+    });
+  </script>
+</body>
+</html>
