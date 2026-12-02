@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Edge Client {{ client_id }} ({{ domain_name }}) | Federated GAT + XAI</title>
+  <title>Edge Client {{ client_id }} ({{ domain_name }}) | Open-Set Federated GAT + XAI</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
   <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
@@ -49,7 +49,7 @@
       border-radius: 8px;
       padding: 0.65rem 0.8rem;
       font-size: 0.78rem;
-      max-height: 185px;
+      max-height: 195px;
       overflow-y: auto;
       white-space: pre-wrap;
     }
@@ -68,12 +68,18 @@
       background: linear-gradient(90deg, rgba(14,165,233,0.12), rgba(16,185,129,0.1));
       border: 1px solid rgba(56,189,248,0.35);
       border-radius: 10px;
-      padding: 0.7rem 0.95rem;
+      padding: 0.75rem 0.95rem;
     }
     .telemetry-banner.training-live {
       border-color: #f59e0b;
       background: linear-gradient(90deg, rgba(245,158,11,0.18), rgba(239,68,68,0.12));
       box-shadow: 0 0 18px rgba(245, 158, 11, 0.35);
+    }
+    .soc-label-panel {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(168, 85, 247, 0.45);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
     }
     #localVisCanvas {
       width: 100%;
@@ -90,6 +96,11 @@
       padding: 0.65rem 0.85rem;
       animation: blinkBorder 1.2s infinite alternate;
     }
+    .novel-class-pill {
+      background: rgba(168, 85, 247, 0.22);
+      border: 1px solid #c084fc;
+      color: #e9d5ff;
+    }
     @keyframes blinkBorder {
       from { box-shadow: 0 0 4px rgba(239, 68, 68, 0.3); }
       to { box-shadow: 0 0 16px rgba(239, 68, 68, 0.75); }
@@ -98,8 +109,15 @@
       background: #0b1324;
       border: 1px solid #223456;
       border-radius: 8px;
-      padding: 0.5rem;
+      padding: 0.45rem;
       text-align: center;
+    }
+    .forensic-strip {
+      background: #091224;
+      border: 1px dashed #2b4570;
+      border-radius: 8px;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.78rem;
     }
   </style>
 </head>
@@ -125,6 +143,7 @@
           <i class="bi bi-activity me-1"></i>Sniffer :9999 (NodePort :<span id="hdrNodePort">30001</span>) |
           <span id="hdrPkts">0</span> pkts (<span id="hdrPps">0.0</span> pkt/s)
         </span>
+        <span id="hdrClassCountBadge" class="badge novel-class-pill py-2 px-3 mono">Kiến trúc: 4 Lớp</span>
         <span id="hdrModelBadge" class="badge bg-secondary py-2 px-3 fs-6 mono">Model: Chưa nạp</span>
         <a href="http://localhost:8000" target="_blank" class="btn btn-sm btn-outline-light">
           <i class="bi bi-cloud-check-fill me-1"></i>Cloud SOC (:8000)
@@ -152,7 +171,7 @@
                       <span id="stepModelStatus" class="badge bg-secondary">Chưa nạp</span>
                     </div>
                     <p class="small text-secondary mb-2">
-                      Nhận trọng số nền <code>global_model_v1.pth</code> (3 lớp: <code>Normal</code>, <code>DoS</code>, <code>Recon</code>; chưa biết <code>DDoS</code>) từ Pod Cloud Server.
+                      Nhận trọng số nền <code>global_model_v1.pth</code> (4 đầu ra: đã học <code>Normal</code>, <code>DoS</code>, <code>Recon</code>; bỏ trống <code>DDoS</code> &amp; hỗ trợ mở rộng lớp thứ 5+).
                     </p>
                   </div>
                   <button id="btnInitModel" onclick="initModel()" class="btn btn-sm btn-primary w-100 fw-semibold">
@@ -182,9 +201,9 @@
 
           <div class="col-lg-5">
             <div class="small fw-semibold text-light mb-1">
-              <i class="bi bi-pie-chart-fill text-info me-1"></i>Phân bố Tập Đồ thị Huấn luyện Cục bộ tại Pod {{ domain_name }}:
+              <i class="bi bi-pie-chart-fill text-info me-1"></i>Phân bố Tập Đồ thị Huấn luyện tại Pod {{ domain_name }} (Tự mở rộng khi thêm lớp):
             </div>
-            <div style="height: 135px;">
+            <div style="height: 145px;">
               <canvas id="datasetDistChart"></canvas>
             </div>
           </div>
@@ -192,58 +211,72 @@
       </div>
     </div>
 
-    <!-- SECTION 2: LIVE SNIFFER + DEMO CONTROLS + IPTABLES ISOLATION -->
+    <!-- SECTION 2 & 3: LIVE MULTI-ATTACK SNIFFER + OPEN-SET FORENSICS + IPTABLES -->
     <div class="row g-3 mb-3">
-      <!-- Traffic Capture & GAT Detection -->
+      <!-- Traffic Capture & Open-Set GAT Detection -->
       <div class="col-lg-6">
         <div class="edge-card h-100">
           <div class="edge-card-header d-flex justify-content-between align-items-center">
-            <span><i class="bi bi-radar text-danger me-2"></i>2. BẮT GÓI TIN SỐNG KALI LINUX &amp; PHÁT HIỆN BẤT THƯỜNG (BOTNET-GAT)</span>
+            <span><i class="bi bi-radar text-danger me-2"></i>2. BẮT GÓI TIN KALI ĐA KIỂU &amp; PHÁT HIỆN BẤT THƯỜNG MỞ (OPEN-SET GAT)</span>
             <span id="snifferEngineBadge" class="badge bg-dark border border-info text-info mono">Port 9999 Active</span>
           </div>
           <div class="p-3">
-            <div class="p-2 rounded bg-dark border border-secondary mb-3 small mono">
-              <span class="text-warning fw-bold"><i class="bi bi-terminal-fill me-1"></i>Lệnh bắn thật từ Kali Linux:</span>
-              <code class="text-info ms-1">sudo hping3 -S -p <span id="kaliPortCmd">30001</span> --flood &lt;IP_Windows&gt;</code>
+            <div class="p-2 rounded bg-dark border border-secondary mb-2 small mono">
+              <div class="text-warning fw-bold mb-1"><i class="bi bi-terminal-fill me-1"></i>Lệnh tấn công thật từ máy ảo Kali Linux (Cổng :<span class="kaliPortSpan">30001</span>):</div>
+              <div class="mb-1"><span class="badge bg-danger me-1">DDoS SYN</span><code class="text-info">sudo hping3 -S -p <span class="kaliPortSpan">30001</span> --flood &lt;IP_Windows&gt;</code></div>
+              <div class="mb-1"><span class="badge novel-class-pill me-1">Kiểu Mới 1 (UDP Amp)</span><code class="text-light">sudo hping3 --udp -d 600 -p <span class="kaliPortSpan">30001</span> --flood &lt;IP_Windows&gt;</code></div>
+              <div><span class="badge novel-class-pill me-1">Kiểu Mới 2 (Xmas Flag)</span><code class="text-light">sudo hping3 -F -P -U -p <span class="kaliPortSpan">30001</span> --flood &lt;IP_Windows&gt;</code></div>
             </div>
 
-            <div class="small text-secondary mb-1 fw-semibold">Nút điều khiển dự phòng (Demo Controls - Bơm đồ thị trực tiếp):</div>
-            <div class="d-flex flex-wrap gap-2 mb-3">
+            <div class="small text-secondary mb-1 fw-semibold">Nút điều khiển dự phòng (Demo Controls — Bơm đồ thị chuẩn &amp; Tấn công Mới thứ 5+):</div>
+            <div class="d-flex flex-wrap gap-1 mb-3">
               <button onclick="simulateTraffic('normal')" class="btn btn-sm btn-outline-success fw-semibold">
-                <i class="bi bi-check-circle me-1"></i>Bơm lưu lượng Normal
+                <i class="bi bi-check-circle me-1"></i>Normal
               </button>
               <button onclick="simulateTraffic('ddos')" class="btn btn-sm btn-danger fw-semibold">
-                <i class="bi bi-lightning-fill me-1"></i>Giả lập tấn công DDoS (ddos_attack_samples.pt)
+                <i class="bi bi-lightning-fill me-1"></i>DDoS (Zero-Day y=1)
               </button>
               <button onclick="simulateTraffic('dos')" class="btn btn-sm btn-outline-warning fw-semibold">
-                <i class="bi bi-exclamation-triangle me-1"></i>Giả lập tấn công DoS
+                <i class="bi bi-exclamation-triangle me-1"></i>DoS
+              </button>
+              <button onclick="simulateTraffic('udp_amp')" class="btn btn-sm novel-class-pill fw-semibold" title="Giả lập tấn công hoàn toàn mới ngoài 4 lớp gốc: UDP Payload Amplification">
+                <i class="bi bi-stars me-1"></i>Tấn công Lạ: UDP-Amp
+              </button>
+              <button onclick="simulateTraffic('xmas_stealth')" class="btn btn-sm novel-class-pill fw-semibold" title="Giả lập tấn công hoàn toàn mới ngoài 4 lớp gốc: TCP Xmas Flag Exploit">
+                <i class="bi bi-bug-fill me-1"></i>Tấn công Lạ: Xmas-Stealth
               </button>
             </div>
 
-            <!-- Detection Result Box -->
+            <!-- Detection & Objective Graph Forensics Result Box -->
             <div id="detectionBox" class="p-3 rounded border border-secondary bg-dark bg-opacity-50">
-              <div class="d-flex justify-content-between align-items-center mb-2">
+              <div class="d-flex justify-content-between align-items-start mb-2 gap-2">
                 <div>
-                  <span class="small text-secondary">Nguồn đồ thị mới nhất:</span>
+                  <span class="small text-secondary">Nguồn đồ thị bắt được mới nhất:</span>
                   <div id="detSource" class="fw-semibold text-light small">Chưa có lưu lượng</div>
                 </div>
                 <div class="text-end">
                   <span id="detPredBadge" class="badge bg-secondary fs-6">--</span>
-                  <div id="detConfText" class="small mono text-info mt-1">Confidence: --%</div>
+                  <div id="detConfText" class="small mono text-info mt-1">Conf: --% | Entropy: --</div>
                 </div>
               </div>
 
-              <!-- Softmax Probabilities -->
+              <!-- Objective Unsupervised Forensics Strip (Why the system suspects an anomaly BEFORE knowing the label!) -->
+              <div id="forensicBox" class="forensic-strip mb-2 mono">
+                <span class="text-warning fw-semibold"><i class="bi bi-search me-1"></i>Forensics Hình thái Đồ thị (Khách quan, chưa cần nhãn):</span>
+                <div id="forensicSummary" class="text-secondary mt-1">Chờ lưu lượng vào cổng 9999 hoặc nút mô phỏng...</div>
+              </div>
+
+              <!-- Dynamic Softmax Probabilities across all K classes (4, 5, 6...) -->
               <div class="row g-2 text-center mt-1" id="probBarsRow">
-                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Normal</div><div id="pNormal" class="fw-bold text-success mono">--%</div></div></div>
-                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DDoS</div><div id="pDDoS" class="fw-bold text-danger mono">--%</div></div></div>
-                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DoS</div><div id="pDoS" class="fw-bold text-warning mono">--%</div></div></div>
-                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Recon</div><div id="pRecon" class="fw-bold text-info mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Normal (0)</div><div class="fw-bold text-success mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DDoS (1)</div><div class="fw-bold text-danger mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">DoS (2)</div><div class="fw-bold text-warning mono">--%</div></div></div>
+                <div class="col-3"><div class="metric-mini"><div class="small text-secondary">Recon (3)</div><div class="fw-bold text-info mono">--%</div></div></div>
               </div>
 
               <div id="zeroDayBanner" class="zero-day-alert mt-3 d-none small">
-                <i class="bi bi-shield-exclamation me-1 fs-6"></i>
-                <span id="zeroDayText"></span>
+                <div class="fw-bold"><i class="bi bi-shield-exclamation me-1"></i><span id="zeroDayText"></span></div>
+                <div id="socRecText" class="mt-1 text-warning small"></div>
               </div>
             </div>
           </div>
@@ -254,19 +287,17 @@
       <div class="col-lg-6">
         <div class="edge-card h-100">
           <div class="edge-card-header d-flex justify-content-between align-items-center">
-            <span><i class="bi bi-fire text-warning me-2"></i>3. CÔ LẬP TẦNG MẠNG THỰC TẾ BẰNG IPTABLES (NET_ADMIN)</span>
+            <span><i class="bi bi-fire text-warning me-2"></i>3. PHẢN ỨNG TỨC THỜI: CÔ LẬP IP BẰNG IPTABLES (KHÔNG CẦN ĐỢI BIẾT TÊN LỚP)</span>
             <button onclick="refreshIptables()" class="btn btn-xs btn-sm btn-outline-info py-0 px-2">
               <i class="bi bi-arrow-repeat me-1"></i>Làm mới iptables -L
             </button>
           </div>
           <div class="p-3">
-            <!-- Suspect IP List -->
             <div class="small fw-semibold text-light mb-2">Danh sách IP nguồn nghi vấn phát hiện tại biên:</div>
             <div id="suspectIpContainer" class="mb-2">
               <div class="text-secondary small fst-italic">Chưa có IP nghi vấn nào.</div>
             </div>
 
-            <!-- Manual IP Block / Unblock Input -->
             <div class="input-group input-group-sm mb-3">
               <span class="input-group-text bg-dark border-secondary text-secondary mono">IP Nguồn</span>
               <input id="manualIpInput" type="text" class="form-control bg-dark border-secondary text-light mono" placeholder="VD: IP máy ảo Kali 192.168.x.x" />
@@ -287,90 +318,10 @@
       </div>
     </div>
 
-    <!-- SECTION 3: LOCAL FINE-TUNING ("TRAIN Ở ĐÂU?") + LIVE CONVERGENCE & BEFORE/AFTER CHARTS -->
+    <!-- SECTION 4: LOCAL XAI ENGINE (STEP BEFORE HUMAN LABELING IN REAL SOC!) -->
     <div class="edge-card mb-3">
       <div class="edge-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
-        <span><i class="bi bi-gpu-card text-success me-2"></i>4. HUẤN LUYỆN CỤC BỘ TẠI BIÊN (LOCAL FINE-TUNING) &amp; ĐỒNG BỘ HỌC LIÊN KẾT</span>
-        <span class="badge bg-success bg-opacity-25 border border-success text-success mono">
-          <i class="bi bi-shield-check me-1"></i>Dữ liệu thô chỉ lưu cục bộ tại Pod — 0 Byte gửi lên Cloud
-        </span>
-      </div>
-      <div class="p-3">
-        <!-- Hardware & Execution Location Banner ("CHÚNG TRAIN Ở ĐÂU?") -->
-        <div id="trainLocationBanner" class="telemetry-banner mb-3">
-          <div class="row g-2 align-items-center">
-            <div class="col-lg-8">
-              <div class="fw-bold text-info small text-uppercase mb-1">
-                <i class="bi bi-geo-alt-fill text-warning me-1"></i>Định vị Môi trường Thực thi Huấn luyện (Where Training Happens):
-              </div>
-              <div class="mono small text-light">
-                Container Host: <strong class="text-warning" id="telHost">--</strong> (<span id="telIp">--</span>) |
-                Thiết bị: <strong class="text-info" id="telDevice">PyTorch CPU</strong> |
-                Cgroup: <strong id="telCgroup">CPU 500m / RAM 1024 MiB</strong> |
-                RAM đang dùng: <strong class="text-success" id="telRss">-- MB</strong>
-              </div>
-              <div class="small text-secondary mt-1">
-                Vòng lặp tối ưu <code>AdamW</code> chạy <strong>100% bên trong Pod Edge {{ client_id }} ({{ domain_name }})</strong> trên đồ thị tấn công vừa bắt được trộn cùng tập Replay cục bộ (chống quên kiến thức cũ).
-              </div>
-            </div>
-            <div class="col-lg-4 d-flex flex-column gap-2">
-              <button id="btnLocalTrain" onclick="startLocalTrain()" class="btn btn-warning text-dark fw-bold btn-sm py-2">
-                <i class="bi bi-play-circle-fill me-1"></i>1. Gán nhãn DDoS (y=1) &amp; Train Cục bộ (6 Epochs)
-              </button>
-              <div class="d-flex gap-2">
-                <button id="btnSendWeights" onclick="sendWeights()" class="btn btn-primary fw-semibold btn-sm flex-grow-1">
-                  <i class="bi bi-cloud-upload-fill me-1"></i>2. Upload Trọng số (.pth)
-                </button>
-                <button onclick="manualReloadModel()" class="btn btn-outline-info btn-sm" title="Tải nóng Global Model mới nhất từ Cloud">
-                  <i class="bi bi-arrow-clockwise"></i> Hot-Reload
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Dual Visual Training Charts -->
-        <div class="row g-3">
-          <div class="col-lg-6">
-            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
-              <div class="d-flex justify-content-between align-items-center mb-1">
-                <span class="small fw-semibold text-light">
-                  <i class="bi bi-graph-down-arrow text-warning me-1"></i>Biểu đồ Hội tụ Theo từng Epoch (Loss &amp; Accuracy trực tiếp)
-                </span>
-                <span id="epochStatusText" class="mono small text-warning">Chưa chạy Fine-tune</span>
-              </div>
-              <div style="height: 210px;">
-                <canvas id="epochLineChart"></canvas>
-              </div>
-            </div>
-          </div>
-
-          <div class="col-lg-6">
-            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
-              <div class="d-flex justify-content-between align-items-center mb-1">
-                <span class="small fw-semibold text-light">
-                  <i class="bi bi-bar-chart-fill text-info me-1"></i>Độ chính xác 4 Lớp: Trước (v1) vs. Sau Fine-tune / Hot-Reload v2
-                </span>
-                <span id="afterAccBadge" class="mono small text-success">--</span>
-              </div>
-              <div style="height: 210px;">
-                <canvas id="beforeAfterChart"></canvas>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Epoch Stream Log -->
-        <div class="mt-2">
-          <div id="trainEpochLog" class="terminal-box mono" style="max-height: 110px;">Chờ kích hoạt Local Fine-tuning...</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- SECTION 4: LOCAL XAI ENGINE & ANONYMIZED JSON PREVIEW -->
-    <div class="edge-card">
-      <div class="edge-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
-        <span><i class="bi bi-eye-fill text-info me-2"></i>5. LOCAL XAI ENGINE (CHẠY TẠI EDGE CPU) &amp; ẨN DANH SUBGRAPH TRƯỚC KHI GỬI CLOUD</span>
+        <span><i class="bi bi-eye-fill text-info me-2"></i>4. ĐIỀU TRA BẰNG LOCAL XAI TẠI BIÊN (HỖ TRỢ CHUYÊN GIA ĐỊNH DANH NHÃN) &amp; ẨN DANH GỬI CLOUD</span>
         <div class="d-flex gap-2">
           <button id="btnXaiRollout" onclick="runXai('attention_rollout')" class="btn btn-sm btn-info text-dark fw-bold">
             <i class="bi bi-lightning-charge-fill me-1"></i>Attention Rollout (~vài ms) + Báo Cloud
@@ -382,10 +333,10 @@
       </div>
       <div class="p-3">
         <div class="row g-3">
-          <!-- Local Subgraph (with Real IPs for Domain Admin) -->
+          <!-- Local Subgraph (with Real IPs for Domain Admin to verify single-source vs multi-source vs novel topology) -->
           <div class="col-lg-6">
             <div class="small fw-semibold text-light mb-1">
-              Subgraph Giải thích Nội bộ (Hiển thị IP thật cho Quản trị viên Miền {{ domain_name }}):
+              Subgraph Giải thích Nội bộ (Hiển thị IP thật giúp Quản trị viên Miền {{ domain_name }} xác định loại tấn công):
             </div>
             <div id="localVisCanvas"></div>
             <div class="row g-2 mt-2">
@@ -404,8 +355,133 @@
               </span>
               <span id="cloudSentBadge" class="badge bg-secondary">Chưa gửi</span>
             </div>
-            <div id="anonJsonPreview" class="json-preview-box mono">// Chọn Attention Rollout hoặc GNNExplainer để giải thích đồ thị tại Edge CPU và xem gói JSON đã ẩn danh IP trước khi đẩy lên Cloud Dashboard...</div>
+            <div id="anonJsonPreview" class="json-preview-box mono">// Chạy Attention Rollout hoặc GNNExplainer để điều tra cấu trúc Subgraph (1 nguồn hay đa nguồn, cạnh nào bất thường) trước khi định danh nhãn ở Bước 5...</div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 5: HUMAN-IN-THE-LOOP SOC LABELING + DYNAMIC 5TH+ CLASS EXPANSION & LOCAL FINE-TUNING -->
+    <div class="edge-card">
+      <div class="edge-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span><i class="bi bi-gpu-card text-success me-2"></i>5. CHUYÊN GIA SOC ĐỊNH DANH NHÃN (HỖ TRỢ MỞ RỘNG LỚP THỨ 5+) &amp; FINE-TUNE CỤC BỘ TẠI BIÊN</span>
+        <span class="badge bg-success bg-opacity-25 border border-success text-success mono">
+          <i class="bi bi-shield-check me-1"></i>Dữ liệu thô 100% tại Pod — Hỗ trợ Class-Incremental FedAvg
+        </span>
+      </div>
+      <div class="p-3">
+        <!-- Hardware & Execution Location Banner ("TRAIN Ở ĐÂU?") -->
+        <div id="trainLocationBanner" class="telemetry-banner mb-3">
+          <div class="fw-bold text-info small text-uppercase mb-1">
+            <i class="bi bi-geo-alt-fill text-warning me-1"></i>Định vị Môi trường Thực thi Huấn luyện (Where Training Happens):
+          </div>
+          <div class="mono small text-light">
+            Container Host: <strong class="text-warning" id="telHost">--</strong> (<span id="telIp">--</span>) |
+            Thiết bị: <strong class="text-info" id="telDevice">PyTorch CPU</strong> |
+            Cgroup: <strong id="telCgroup">CPU 500m / RAM 1024 MiB</strong> |
+            RAM đang dùng: <strong class="text-success" id="telRss">-- MB</strong>
+          </div>
+        </div>
+
+        <!-- SOC Analyst Human-in-the-Loop Labeling & Dynamic Class Expansion Box -->
+        <div class="soc-label-panel mb-3">
+          <div class="row g-3 align-items-end">
+            <div class="col-lg-4">
+              <label class="form-label small fw-bold text-info mb-1">
+                <i class="bi bi-person-check-fill me-1"></i>Chế độ Chuyên gia SOC Định danh Nhãn:
+              </label>
+              <select id="labelModeSelect" onchange="onLabelModeChange()" class="form-select form-select-sm bg-dark text-light border-info fw-semibold">
+                <option value="existing">Gán vào Lớp đã có trong kiến trúc (y = 0 .. K-1)</option>
+                <option value="new_class">+ Tạo &amp; Mở rộng Lớp Tấn công Mới hoàn toàn (y = K)</option>
+              </select>
+            </div>
+
+            <!-- Existing Class Selector -->
+            <div class="col-lg-4" id="existingClassCol">
+              <label class="form-label small fw-bold text-light mb-1">
+                Chọn Nhãn Lớp Đích (Chỉ số <code>y</code> trong <code>CrossEntropyLoss</code>):
+              </label>
+              <select id="existingClassSelect" class="form-select form-select-sm bg-dark text-warning border-secondary mono fw-semibold">
+                <option value="0">y = 0 — Normal (Bình thường)</option>
+                <option value="1" selected>y = 1 — DDoS (Khe Zero-Day có sẵn: Đa nguồn)</option>
+                <option value="2">y = 2 — DoS (Từ chối dịch vụ đơn nguồn)</option>
+                <option value="3">y = 3 — Reconnaissance (Dò quét mạng)</option>
+              </select>
+            </div>
+
+            <!-- Dynamic Brand-New 5th+ Class Input -->
+            <div class="col-lg-4 d-none" id="newClassCol">
+              <label class="form-label small fw-bold text-light mb-1">
+                Đặt Tên Lớp Mới (<code id="nextClassIdxLabel">y = 4</code> &rarr; Mở rộng <code>Linear(64, K+1)</code>):
+              </label>
+              <div class="input-group input-group-sm">
+                <input id="newClassNameInput" type="text" class="form-control bg-dark border-info text-white mono" placeholder="VD: UDP_Amplification" value="UDP_Amplification" />
+              </div>
+              <div class="mt-1 d-flex flex-wrap gap-1">
+                <span class="small text-secondary">Gợi ý nhanh:</span>
+                <button type="button" onclick="fillNewClassName('UDP_Amplification')" class="badge novel-class-pill border-0" style="cursor:pointer;">UDP_Amplification</button>
+                <button type="button" onclick="fillNewClassName('Xmas_Stealth_Attack')" class="badge novel-class-pill border-0" style="cursor:pointer;">Xmas_Stealth_Attack</button>
+                <button type="button" onclick="fillNewClassName('IoT_BruteForce')" class="badge novel-class-pill border-0" style="cursor:pointer;">IoT_BruteForce</button>
+              </div>
+            </div>
+
+            <!-- Action Buttons -->
+            <div class="col-lg-4">
+              <div class="d-flex flex-column gap-2">
+                <button id="btnLocalTrain" onclick="startLocalTrain()" class="btn btn-warning text-dark fw-bold btn-sm py-2">
+                  <i class="bi bi-play-circle-fill me-1"></i>1. Xác nhận Gán nhãn &amp; Fine-tune Cục bộ (6 Epochs)
+                </button>
+                <div class="d-flex gap-2">
+                  <button id="btnSendWeights" onclick="sendWeights()" class="btn btn-primary fw-semibold btn-sm flex-grow-1">
+                    <i class="bi bi-cloud-upload-fill me-1"></i>2. Upload Trọng số (.pth + Lớp mới)
+                  </button>
+                  <button onclick="manualReloadModel()" class="btn btn-outline-info btn-sm" title="Tải nóng Global Model mới nhất từ Cloud">
+                    <i class="bi bi-arrow-clockwise"></i> Hot-Reload
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="socHintStrip" class="small text-secondary mt-2 mono">
+            <i class="bi bi-info-circle text-info me-1"></i>Giải thích kỹ thuật: Mạng nơ-ron tối ưu hàm Loss theo chỉ số nguyên <code>y</code>. Nếu gặp tấn công mới ngoài 4 lớp gốc, chế độ <strong>+ Tạo Lớp Mới</strong> sẽ tự động cấy thêm nơ-ron đầu ra thứ <code>K+1</code> vào <code>BotnetGAT.classifier[4]</code> mà vẫn giữ nguyên 100% trọng số các lớp cũ!
+          </div>
+        </div>
+
+        <!-- Dual Visual Training Charts -->
+        <div class="row g-3">
+          <div class="col-lg-6">
+            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="small fw-semibold text-light">
+                  <i class="bi bi-graph-down-arrow text-warning me-1"></i>Biểu đồ Hội tụ Theo từng Epoch (Loss &amp; Accuracy lớp vừa gán nhãn)
+                </span>
+                <span id="epochStatusText" class="mono small text-warning">Chưa chạy Fine-tune</span>
+              </div>
+              <div style="height: 215px;">
+                <canvas id="epochLineChart"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-lg-6">
+            <div class="p-2 rounded border border-secondary bg-dark bg-opacity-25">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="small fw-semibold text-light">
+                  <i class="bi bi-bar-chart-fill text-info me-1"></i>Độ chính xác Toàn bộ các Lớp (4 &rarr; 5+ lớp): Trước vs. Sau Cập nhật
+                </span>
+                <span id="afterAccBadge" class="mono small text-success">--</span>
+              </div>
+              <div style="height: 215px;">
+                <canvas id="beforeAfterChart"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Epoch Stream Log -->
+        <div class="mt-2">
+          <div id="trainEpochLog" class="terminal-box mono" style="max-height: 115px;">Chờ chuyên gia SOC xác nhận nhãn và kích hoạt Local Fine-tuning...</div>
         </div>
       </div>
     </div>
@@ -427,24 +503,66 @@
     let epochChart = null;
     let beforeAfterChart = null;
     let localVis = null;
+    let currentClassNames = ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
+    let lastAutoSuggestedKey = '';
+
+    const PALETTE = ['#10b981', '#ef4444', '#f59e0b', '#38bdf8', '#c084fc', '#f472b6', '#2dd4bf', '#facc15'];
 
     function notify(msg, cls = 'text-bg-info') {
       const el = document.getElementById('edgeToast');
       el.className = `toast align-items-center border-0 ${cls}`;
       document.getElementById('edgeToastMsg').textContent = msg;
-      new bootstrap.Toast(el, { delay: 3800 }).show();
+      new bootstrap.Toast(el, { delay: 4200 }).show();
+    }
+
+    function onLabelModeChange() {
+      const mode = document.getElementById('labelModeSelect').value;
+      const exCol = document.getElementById('existingClassCol');
+      const newCol = document.getElementById('newClassCol');
+      if (mode === 'new_class') {
+        exCol.classList.add('d-none');
+        newCol.classList.remove('d-none');
+        document.getElementById('nextClassIdxLabel').textContent = `y = ${currentClassNames.length}`;
+      } else {
+        exCol.classList.remove('d-none');
+        newCol.classList.add('d-none');
+      }
+    }
+
+    function fillNewClassName(name) {
+      document.getElementById('newClassNameInput').value = name;
+    }
+
+    function syncExistingClassDropdown(names) {
+      const sel = document.getElementById('existingClassSelect');
+      const prevVal = sel.value;
+      const descMap = {
+        0: 'Normal (Bình thường)',
+        1: 'DDoS (Khe Zero-Day có sẵn: Đa nguồn)',
+        2: 'DoS (Từ chối dịch vụ đơn nguồn)',
+        3: 'Reconnaissance (Dò quét mạng)'
+      };
+      sel.innerHTML = names.map((c, idx) => {
+        const label = descMap[idx] || `${c} (Lớp mở rộng động #${idx + 1})`;
+        return `<option value="${idx}">y = ${idx} — ${label}</option>`;
+      }).join('');
+      if ([...sel.options].some(o => o.value === prevVal)) {
+        sel.value = prevVal;
+      } else {
+        sel.value = '1';
+      }
+      document.getElementById('nextClassIdxLabel').textContent = `y = ${names.length}`;
     }
 
     function initEdgeCharts() {
-      // 1. Dataset Distribution Chart
       datasetChart = new Chart(document.getElementById('datasetDistChart').getContext('2d'), {
         type: 'bar',
         data: {
-          labels: ['Normal', 'DDoS (Zero-Day)', 'DoS', 'Reconnaissance'],
+          labels: ['Normal (0)', 'DDoS (1)', 'DoS (2)', 'Recon (3)'],
           datasets: [{
-            label: 'Số đồ thị Huấn luyện tại Pod Biên',
+            label: 'Số đồ thị tại Pod Biên',
             data: [0, 0, 0, 0],
-            backgroundColor: ['#10b981', '#ef4444', '#f59e0b', '#38bdf8'],
+            backgroundColor: PALETTE.slice(0, 4),
             borderRadius: 5
           }]
         },
@@ -460,7 +578,6 @@
         }
       });
 
-      // 2. Live Epoch Convergence Line Chart
       epochChart = new Chart(document.getElementById('epochLineChart').getContext('2d'), {
         type: 'line',
         data: {
@@ -485,10 +602,10 @@
               pointRadius: 4
             },
             {
-              label: 'DDoS Class Acc (%)',
+              label: 'Target Class Acc (%)',
               data: [],
               yAxisID: 'yAcc',
-              borderColor: '#38bdf8',
+              borderColor: '#c084fc',
               borderDash: [4, 3],
               tension: 0.3,
               pointRadius: 4
@@ -522,14 +639,13 @@
         }
       });
 
-      // 3. Before vs After 4-Class Accuracy Chart
       beforeAfterChart = new Chart(document.getElementById('beforeAfterChart').getContext('2d'), {
         type: 'bar',
         data: {
-          labels: ['Normal', 'DDoS (Zero-Day)', 'DoS', 'Reconnaissance'],
+          labels: ['Normal', 'DDoS', 'DoS', 'Reconnaissance'],
           datasets: [
             {
-              label: 'Trước (Model v1 - 3 Lớp)',
+              label: 'Trước cập nhật (Baseline)',
               data: [0, 0, 0, 0],
               backgroundColor: 'rgba(148, 163, 184, 0.5)',
               borderColor: '#94a3b8',
@@ -537,9 +653,9 @@
               borderRadius: 4
             },
             {
-              label: 'Sau Fine-tune / Hot-Reload v2',
+              label: 'Sau Fine-tune / Hot-Reload',
               data: [0, 0, 0, 0],
-              backgroundColor: 'rgba(16, 185, 129, 0.8)',
+              backgroundColor: 'rgba(16, 185, 129, 0.82)',
               borderColor: '#10b981',
               borderWidth: 1.5,
               borderRadius: 4
@@ -558,15 +674,34 @@
       });
     }
 
+    function renderProbabilityCards(probs, names) {
+      const row = document.getElementById('probBarsRow');
+      if (!probs) return;
+      const colCls = names.length <= 4 ? 'col-3' : (names.length === 5 ? 'col' : 'col-4 col-md-2');
+      const colorText = ['text-success', 'text-danger', 'text-warning', 'text-info', 'text-light', 'text-light'];
+      row.innerHTML = names.map((cname, idx) => {
+        const val = probs[cname] !== undefined ? probs[cname] : 0;
+        const extraStyle = idx >= 4 ? 'border-color:#c084fc; background:rgba(168,85,247,0.12);' : '';
+        const txtCls = idx >= 4 ? 'text-white' : (colorText[idx] || 'text-light');
+        return `
+          <div class="${colCls}">
+            <div class="metric-mini" style="${extraStyle}">
+              <div class="small text-secondary text-truncate" title="${cname} (y=${idx})">${cname} (${idx})</div>
+              <div class="fw-bold ${txtCls} mono">${val}%</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
     function renderState(st) {
       if (!st) return;
-      // Header & Telemetry
       const tel = st.telemetry || {};
       document.getElementById('hdrPodHost').textContent = tel.pod_hostname || '--';
       document.getElementById('hdrPodIp').textContent = tel.pod_ip || '--';
       document.getElementById('hdrLimits').textContent = `CPU ${tel.cpu_limit || '500m'} / RAM ${tel.mem_limit || '1024 MiB'}`;
       document.getElementById('hdrNodePort').textContent = st.node_port_hint || '30001';
-      document.getElementById('kaliPortCmd').textContent = st.node_port_hint || '30001';
+      document.querySelectorAll('.kaliPortSpan').forEach(el => { el.textContent = st.node_port_hint || '30001'; });
 
       document.getElementById('telHost').textContent = tel.pod_hostname || '--';
       document.getElementById('telIp').textContent = tel.pod_ip || '--';
@@ -574,7 +709,13 @@
       document.getElementById('telCgroup').textContent = `CPU ${tel.cpu_limit} / RAM ${tel.mem_limit}`;
       document.getElementById('telRss').textContent = `${tel.rss_memory_mb || '--'} MB`;
 
-      // Sniffer stats
+      if (Array.isArray(st.class_names) && st.class_names.length >= 4) {
+        currentClassNames = st.class_names;
+        syncExistingClassDropdown(currentClassNames);
+        document.getElementById('hdrClassCountBadge').textContent =
+          `Kiến trúc: ${currentClassNames.length} Lớp (${currentClassNames.join(', ')})`;
+      }
+
       if (st.sniffer) {
         document.getElementById('hdrPkts').textContent = st.sniffer.total_packets;
         document.getElementById('hdrPps').textContent = st.sniffer.current_pps;
@@ -582,11 +723,10 @@
           st.sniffer.scapy_active ? 'Scapy NET_RAW + Socket :9999' : 'Socket Listener :9999';
       }
 
-      // Model & Dataset Provisioning Badges
       const mBadge = document.getElementById('hdrModelBadge');
       const stepM = document.getElementById('stepModelStatus');
       if (st.model_loaded) {
-        mBadge.className = st.model_version.includes('v2') ? 'badge bg-success py-2 px-3 fs-6 mono' : 'badge bg-primary py-2 px-3 fs-6 mono';
+        mBadge.className = st.model_version !== 'v1' ? 'badge bg-success py-2 px-3 fs-6 mono' : 'badge bg-primary py-2 px-3 fs-6 mono';
         mBadge.textContent = `Model: ${st.model_version}`;
         stepM.className = 'badge bg-success';
         stepM.textContent = `Đã nạp ${st.model_version}`;
@@ -600,10 +740,12 @@
       const stepD = document.getElementById('stepDataStatus');
       if (st.dataset_loaded && st.dataset_summary?.train_by_class) {
         stepD.className = 'badge bg-success';
-        stepD.textContent = `${st.dataset_summary.total_graphs} đồ thị`;
+        stepD.textContent = `${st.dataset_summary.total_graphs} đồ thị gốc`;
         const tc = st.dataset_summary.train_by_class;
-        const ddosCnt = (tc['DDoS'] || 0) + (st.dataset_summary.new_ddos_labeled || 0);
-        datasetChart.data.datasets[0].data = [tc['Normal'] || 0, ddosCnt, tc['DoS'] || 0, tc['Reconnaissance'] || 0];
+        const newly = st.dataset_summary.newly_labeled_by_class || {};
+        datasetChart.data.labels = currentClassNames.map((c, i) => `${c} (y=${i})`);
+        datasetChart.data.datasets[0].data = currentClassNames.map(c => (tc[c] || 0) + (newly[c] || 0));
+        datasetChart.data.datasets[0].backgroundColor = currentClassNames.map((_, i) => PALETTE[i % PALETTE.length]);
         datasetChart.update();
       } else {
         stepD.className = 'badge bg-secondary';
@@ -615,45 +757,76 @@
       const readyB = document.getElementById('readyStateBadge');
       if (st.model_loaded && st.dataset_loaded) {
         readyB.className = 'badge bg-success';
-        readyB.textContent = `READY — Sẵn sàng Giám sát & Suy luận (${st.model_version})`;
+        readyB.textContent = `READY — Sẵn sàng Giám sát (${st.model_version} | ${currentClassNames.length} lớp)`;
       } else {
         readyB.className = 'badge bg-warning text-dark';
         readyB.textContent = 'STANDBY — Hãy nạp Model & Đồ thị miền';
       }
 
-      // Detection Panel
+      // Detection & Forensics Panel
       if (st.last_detection) {
         const d = st.last_detection;
         document.getElementById('detSource').textContent = `${d.source} (${d.num_nodes} đỉnh, ${d.num_edges} cạnh)`;
         const pb = document.getElementById('detPredBadge');
-        pb.textContent = d.predicted_class;
-        pb.className = d.predicted_class === 'Normal' ? 'badge bg-success fs-6'
-          : (d.predicted_class === 'DDoS' ? 'badge bg-danger fs-6' : 'badge bg-warning text-dark fs-6');
-        document.getElementById('detConfText').textContent = `Confidence: ${d.confidence_pct}% (${d.model_version})`;
-
-        if (d.probabilities) {
-          document.getElementById('pNormal').textContent = d.probabilities['Normal'] + '%';
-          document.getElementById('pDDoS').textContent = d.probabilities['DDoS'] + '%';
-          document.getElementById('pDoS').textContent = d.probabilities['DoS'] + '%';
-          document.getElementById('pRecon').textContent = d.probabilities['Reconnaissance'] + '%';
+        pb.textContent = d.display_class || d.predicted_class;
+        if (d.anomaly_type === 'OPEN_SET_NOVEL') {
+          pb.className = 'badge novel-class-pill fs-6';
+        } else if (d.predicted_class === 'Normal' && !d.is_zero_day_anomaly) {
+          pb.className = 'badge bg-success fs-6';
+        } else if (d.pred_idx >= 4) {
+          pb.className = 'badge novel-class-pill fs-6';
+        } else if (d.predicted_class === 'DDoS' || d.is_zero_day_anomaly) {
+          pb.className = 'badge bg-danger fs-6';
+        } else {
+          pb.className = 'badge bg-warning text-dark fs-6';
         }
+        document.getElementById('detConfText').textContent =
+          `Conf: ${d.confidence_pct}% | Entropy: ${d.entropy_norm ?? '--'} | Margin: ${d.margin_pct ?? '--'}%`;
+
+        if (d.forensics) {
+          const f = d.forensics;
+          document.getElementById('forensicSummary').innerHTML =
+            `<span class="text-info">${f.topology_pattern}</span><br/>` +
+            `Nguồn hội tụ (Fan-in): <strong class="text-white">${f.fan_in_sources}</strong> | ` +
+            `srate_z: <strong class="text-warning">${f.mean_top_srate_z}</strong> | ` +
+            `drate_z: <strong class="text-warning">${f.mean_top_drate_z}</strong> | ` +
+            `state_z: <strong class="text-light">${f.max_state_z}</strong>`;
+        }
+
+        renderProbabilityCards(d.probabilities, currentClassNames);
 
         const zd = document.getElementById('zeroDayBanner');
         if (d.is_zero_day_anomaly) {
           zd.classList.remove('d-none');
           document.getElementById('zeroDayText').textContent = d.anomaly_reason;
+          document.getElementById('socRecText').textContent = d.soc_recommendation || '';
+
+          // Gently pre-select suggested SOC labeling mode once per new detection event
+          const sugKey = `${d.timestamp}-${d.source}-${d.anomaly_type}`;
+          if (sugKey !== lastAutoSuggestedKey) {
+            lastAutoSuggestedKey = sugKey;
+            const modeSel = document.getElementById('labelModeSelect');
+            if (d.suggested_mode === 'new_class') {
+              modeSel.value = 'new_class';
+              if (d.suggested_new_name) {
+                document.getElementById('newClassNameInput').value = d.suggested_new_name;
+              }
+            } else {
+              modeSel.value = 'existing';
+              document.getElementById('existingClassSelect').value = String(d.suggested_class_id ?? 1);
+            }
+            onLabelModeChange();
+          }
         } else {
           zd.classList.add('d-none');
         }
       }
 
-      // Suspect IPs & iptables
       renderSuspectIps(st.suspect_ips || []);
       if (st.iptables_output) {
         document.getElementById('iptablesTerminal').textContent = st.iptables_output;
       }
 
-      // Training Banner & Epoch History
       const banner = document.getElementById('trainLocationBanner');
       if (st.training_state === 'TRAINING') {
         banner.classList.add('training-live');
@@ -666,15 +839,18 @@
       }
 
       if (st.eval_before || st.eval_after) {
-        const cls = ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
+        const evalNames = (st.eval_after?.class_names) || (st.eval_before?.class_names) || currentClassNames;
+        beforeAfterChart.data.labels = evalNames.map((c, idx) => `${c} (${idx})`);
         if (st.eval_before) {
-          beforeAfterChart.data.datasets[0].data = cls.map(c => st.eval_before.per_class_acc[c] || 0);
+          beforeAfterChart.data.datasets[0].data = evalNames.map(c => st.eval_before.per_class_acc[c] ?? 0);
         }
         if (st.eval_after) {
           beforeAfterChart.data.datasets[1].label = `Sau cập nhật (${st.model_version})`;
-          beforeAfterChart.data.datasets[1].data = cls.map(c => st.eval_after.per_class_acc[c] || 0);
+          beforeAfterChart.data.datasets[1].data = evalNames.map(c => st.eval_after.per_class_acc[c] ?? 0);
+          const focusCls = st.last_trained_class_name || evalNames[evalNames.length - 1] || 'DDoS';
+          const focusAcc = st.eval_after.per_class_acc[focusCls] ?? st.eval_after.per_class_acc['DDoS'] ?? 0;
           document.getElementById('afterAccBadge').textContent =
-            `DDoS Acc: ${st.eval_after.per_class_acc['DDoS']}% | Overall: ${st.eval_after.overall_acc}%`;
+            `${focusCls}: ${focusAcc}% | Overall (${evalNames.length} lớp): ${st.eval_after.overall_acc}%`;
         }
         beforeAfterChart.update();
       }
@@ -699,7 +875,8 @@
           <div class="d-flex flex-wrap justify-content-between align-items-center p-2 mb-1 rounded bg-dark border border-secondary">
             <div class="mono small">
               <strong class="text-white">${item.ip}</strong> ${badge}
-              <span class="text-secondary ms-2">(${item.packets} pkts | Lúc ${item.last_seen})</span>
+              <span class="text-info ms-1">[${item.predicted_as || '--'}]</span>
+              <span class="text-secondary ms-1">(${item.packets} pkts | ${item.last_seen})</span>
             </div>
             <div class="d-flex gap-1 mt-1 mt-sm-0">
               <button onclick="isolateIp('${item.ip}')" class="btn btn-xs btn-sm btn-danger py-0 px-2">Cô lập IP (DROP)</button>
@@ -711,18 +888,23 @@
     }
 
     function updateEpochChartFromHistory(hist) {
+      const targetName = hist[hist.length - 1]?.target_class_name || 'Target Class';
       epochChart.data.labels = hist.map(h => `Epoch ${h.epoch}`);
       epochChart.data.datasets[0].data = hist.map(h => h.loss);
       epochChart.data.datasets[1].data = hist.map(h => h.train_acc);
-      epochChart.data.datasets[2].data = hist.map(h => h.ddos_acc);
+      epochChart.data.datasets[2].label = `${targetName} Acc (%)`;
+      epochChart.data.datasets[2].data = hist.map(h => h.target_acc ?? h.ddos_acc);
       epochChart.update();
 
       const last = hist[hist.length - 1];
+      const tAcc = last.target_acc ?? last.ddos_acc;
       document.getElementById('epochStatusText').textContent =
-        `Epoch ${last.epoch}/6 | Loss=${last.loss} | DDoS Acc=${last.ddos_acc}% (${last.elapsed_s}s)`;
-      document.getElementById('trainEpochLog').textContent = hist.map(h =>
-        `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Train Acc: ${h.train_acc}% | DDoS Recall: ${h.ddos_acc}%`
-      ).join('\n');
+        `Epoch ${last.epoch}/6 | Loss=${last.loss} | ${targetName} Acc=${tAcc}% (${last.elapsed_s}s)`;
+      document.getElementById('trainEpochLog').textContent = hist.map(h => {
+        const ca = h.target_acc ?? h.ddos_acc;
+        const cn = h.target_class_name || 'Target';
+        return `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Overall: ${h.train_acc}% | ${cn} (y=${h.target_class_id ?? 1}): ${ca}%`;
+      }).join('\n');
     }
 
     function renderXaiResult(res) {
@@ -737,7 +919,6 @@
 
       document.getElementById('anonJsonPreview').textContent = JSON.stringify(res.cloud_payload, null, 2);
 
-      // Draw local graph with REAL IPs for local administrator
       const sg = res.local_subgraph;
       if (!sg || !sg.nodes) return;
       const nodes = sg.nodes.map(n => {
@@ -776,7 +957,7 @@
     async function initModel() {
       const r = await fetch('/api/init_model', { method: 'POST' });
       const d = await r.json();
-      if (r.ok) notify(`Đã nạp Global Model ${d.model_version} thành công!`, 'text-bg-primary');
+      if (r.ok) notify(`Đã nạp Global Model ${d.model_version} (${d.class_names.length} lớp) thành công!`, 'text-bg-primary');
       else notify(d.detail || 'Lỗi nạp Model', 'text-bg-danger');
     }
 
@@ -795,7 +976,7 @@
         return;
       }
       const cls = d.detection.is_zero_day_anomaly ? 'text-bg-danger' : 'text-bg-info';
-      notify(`Kết quả dự đoán: ${d.detection.predicted_class} (${d.detection.confidence_pct}%)`, cls);
+      notify(`Kết quả: ${d.detection.display_class} (${d.detection.confidence_pct}%)`, cls);
     }
 
     async function isolateIp(ip) {
@@ -838,16 +1019,31 @@
 
     async function startLocalTrain() {
       const btn = document.getElementById('btnLocalTrain');
+      const labelMode = document.getElementById('labelModeSelect').value;
+      const bodyPayload = {
+        label_mode: labelMode,
+        target_class_id: Number(document.getElementById('existingClassSelect').value),
+        new_class_name: document.getElementById('newClassNameInput').value.trim()
+      };
+
       btn.disabled = true;
       epochChart.data.labels = [];
       epochChart.data.datasets.forEach(ds => ds.data = []);
       epochChart.update();
-      document.getElementById('trainEpochLog').textContent = 'Đang khởi tạo DataLoader cục bộ & chuẩn bị Fine-tune 6 Epochs tại Pod biên...';
+      document.getElementById('trainEpochLog').textContent =
+        'Đang khởi tạo DataLoader cục bộ, kiểm tra mở rộng tầng phân loại & chuẩn bị Fine-tune 6 Epochs tại Pod biên...';
       try {
-        const r = await fetch('/api/local_train', { method: 'POST' });
+        const r = await fetch('/api/local_train', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload)
+        });
         const d = await r.json();
-        if (!r.ok) notify(d.detail || 'Lỗi huấn luyện', 'text-bg-danger');
-        else notify('Local Fine-tune hoàn tất! Đã học thành công lớp mới DDoS ngay tại Pod biên!', 'text-bg-success');
+        if (!r.ok) {
+          notify(d.detail || 'Lỗi huấn luyện', 'text-bg-danger');
+        } else {
+          notify(`Đã học thành công nhãn '${d.trained_class_name}' (y=${d.trained_class_id})! Tổng số lớp: ${d.class_names.length}.`, 'text-bg-success');
+        }
       } finally {
         btn.disabled = false;
       }
@@ -859,7 +1055,7 @@
       try {
         const r = await fetch('/api/send_weights', { method: 'POST' });
         const d = await r.json();
-        if (r.ok) notify(`Đã upload trọng số (${d.weight_size_kb} KB) lên Cloud Server!`, 'text-bg-primary');
+        if (r.ok) notify(`Đã upload trọng số (${d.weight_size_kb} KB | ${d.num_classes} lớp) lên Cloud Server!`, 'text-bg-primary');
         else notify(d.detail || 'Lỗi gửi trọng số', 'text-bg-danger');
       } finally {
         btn.disabled = false;
@@ -869,7 +1065,7 @@
     async function manualReloadModel() {
       const r = await fetch('/api/reload_model', { method: 'POST' });
       const d = await r.json();
-      if (r.ok) notify(`Đã Hot-Reload Global Model ${d.model_version}!`, 'text-bg-success');
+      if (r.ok) notify(`Đã Hot-Reload Global Model ${d.model_version} (${d.class_names.length} lớp)!`, 'text-bg-success');
       else notify(d.detail || 'Lỗi tải model', 'text-bg-danger');
     }
 
@@ -885,7 +1081,7 @@
         });
         const d = await r.json();
         if (!r.ok) notify(d.detail || 'Lỗi chạy XAI', 'text-bg-danger');
-        else notify(`XAI hoàn tất trong ${d.edge_latency_ms} ms & đã gửi gói cảnh báo ẩn danh lên Cloud!`, 'text-bg-success');
+        else notify(`XAI hoàn tất trong ${d.edge_latency_ms} ms! Hãy đối chiếu Subgraph để định danh nhãn ở Bước 5.`, 'text-bg-success');
       } finally {
         document.getElementById('btnXaiRollout').disabled = false;
         document.getElementById('btnXaiGnn').disabled = false;
@@ -906,15 +1102,18 @@
         }
         if (msg.type === 'train_epoch' && msg.epoch_data) {
           const h = msg.epoch_data;
+          const cn = h.target_class_name || 'Target';
+          const ca = h.target_acc ?? h.ddos_acc;
           epochChart.data.labels.push(`Epoch ${h.epoch}`);
           epochChart.data.datasets[0].data.push(h.loss);
           epochChart.data.datasets[1].data.push(h.train_acc);
-          epochChart.data.datasets[2].data.push(h.ddos_acc);
+          epochChart.data.datasets[2].label = `${cn} Acc (%)`;
+          epochChart.data.datasets[2].data.push(ca);
           epochChart.update();
           document.getElementById('epochStatusText').textContent =
-            `Đang train tại ${h.pod_hostname}: Epoch ${h.epoch}/6 | Loss=${h.loss} | DDoS Acc=${h.ddos_acc}%`;
+            `Đang train tại ${h.pod_hostname}: Epoch ${h.epoch}/6 | Loss=${h.loss} | ${cn}=${ca}%`;
           const logEl = document.getElementById('trainEpochLog');
-          const line = `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Train Acc: ${h.train_acc}% | DDoS Recall: ${h.ddos_acc}%`;
+          const line = `[Pod ${h.pod_hostname} | RAM ${h.rss_memory_mb}MB | t=${h.elapsed_s}s] Epoch ${h.epoch}/6 -> Loss: ${h.loss.toFixed(4)} | Overall: ${h.train_acc}% | ${cn} (y=${h.target_class_id ?? 1}): ${ca}%`;
           logEl.textContent = logEl.textContent.startsWith('Đang khởi tạo') ? line : (logEl.textContent + '\n' + line);
           logEl.scrollTop = logEl.scrollHeight;
           if (msg.telemetry) {
@@ -924,9 +1123,9 @@
         }
         if (msg.state) renderState(msg.state);
         if (msg.type === 'live_attack_detected') {
-          notify(`Phát hiện luồng Flood thực tế từ Kali (${msg.detection.suspect_ip})!`, 'text-bg-danger');
+          notify(`Bắt luồng Kali (${msg.detection.suspect_ip}) -> ${msg.detection.display_class}!`, 'text-bg-danger');
         } else if (msg.type === 'model_reloaded') {
-          notify(`Đã tự động Hot-Reload Global Model ${msg.model_version} từ Cloud Server!`, 'text-bg-success');
+          notify(`Đã tự động Hot-Reload Global Model ${msg.model_version} (${msg.class_names?.length || 4} lớp) từ Cloud Server!`, 'text-bg-success');
         }
       };
       ws.onclose = () => {
@@ -938,6 +1137,7 @@
 
     window.addEventListener('DOMContentLoaded', async () => {
       initEdgeCharts();
+      onLabelModeChange();
       try {
         const r = await fetch('/api/state');
         renderState(await r.json());

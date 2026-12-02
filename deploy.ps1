@@ -126,18 +126,26 @@ Write-Host @"
   - Tren Client 1 (:8001), muc 3 (iptables): Bam 'Co lap IP (DROP)' canh IP nguon nghi van.
   - Quan sat khung terminal 'iptables -L INPUT -n -v' hien thi rule DROP that trong nhan Linux.
 
-[BUOC 4] GAN NHAN & FINE-TUNE CUC BO TAI EDGE POD 1 + XEM BIEU DO TRUC QUAN:
-  - Tren Client 1 (:8001), muc 4: Chi ro hop thong tin Pod dang train (Pod Hostname, CPU 500m, 0 Byte du lieu tho len Cloud).
-  - Bam '1. Gan nhan DDoS (y=1) & Train Cuc bo (5 Epochs)' -> Xem duong Loss/Acc nhay tung Epoch & bieu do 4 lop.
-  - Bam '2. Upload Trong so (.pth)' de gui state_dict kem co uu tien tri thuc moi len Cloud Server.
+[BUOC 4] DIEU TRA BANG LOCAL XAI TRUOC -> CHUYEN GIA SOC DINH DANH NHAN & FINE-TUNE:
+  - Tren Client 1 (:8001), muc 4 (Local XAI): Bam 'Attention Rollout' de xem Subgraph chua IP that (thay ro da nguon Fan-in).
+  - Tai muc 5 (Chuyen gia SOC Dinh danh Nhan): Chon nhan 'y = 1 - DDoS' -> Bam '1. Xac nhan Gan nhan & Fine-tune (6 Epochs)'.
+  - Bam '2. Upload Trong so (.pth + Lop moi)' de gui state_dict len Cloud Server (0 Byte du lieu tho).
 
-[BUOC 5] TONG HOP TRONG SO UU TIEN (WEIGHTED FEDAVG 75%/25%) & HOT-RELOAD v2:
-  - Chuyen sang Cloud SOC (:8000), bam 'Tong hop trong so (FedAvg Uu tien 75%/25%) & Phat tan Hot-Reload'.
+[BUOC 5] TONG HOP CLASS-INCREMENTAL FEDAVG & HOT-RELOAD v2:
+  - Chuyen sang Cloud SOC (:8000), bam 'Tong hop Class-Incremental FedAvg & Hot-Reload'.
   - Server nang cap len Global Model v2 va tu dong day v2 xuong ca Client 1 & Client 2!
 
-[BUOC 6] KIEM CHUNG TRI THUC LIEN KET TREN CLIENT 2 (SMART FACTORY) & GIAI THICH XAI:
-  - Mo Client 2 (:8002), ban tan cong vao cong 30002 hoac bam 'Gia lap tan cong DDoS':
+[BUOC 6] KIEM CHUNG TRI THUC LIEN KET TREN CLIENT 2 (SMART FACTORY):
+  - Mo Client 2 (:8002), ban tan cong DDoS vao cong 30002 hoac bam 'DDoS (Zero-Day y=1)':
       sudo hping3 -S -p 30002 --flood $PrimaryIP
-  - Nho Global Model v2, Client 2 nhan dien CHINH XAC ngay lop 'DDoS' (100% / 5/5 mau kiem thu)!
-  - Tai muc 5 (Local XAI), chay ca 'Attention Rollout' (~2ms) & 'GNNExplainer' (~300ms) roi xem do thi an danh tren Cloud SOC (:8000).
+  - Nho Global Model v2, Client 2 nhan dien CHINH XAC ngay lop 'DDoS'!
+
+[BUOC 7 - NANG CAO] TAN CONG KIEU MOI HOAN TOAN (LOP THU 5+) TU KALI & MO RONG KIEN TRUC DONG:
+  - Tu Kali Linux, ban 1 kieu tan cong MOI LA ngoai 4 lop goc vao Client 1 (VD: UDP Payload Amplification hoac TCP Xmas):
+      sudo hping3 --udp -d 600 -p 30001 --flood $PrimaryIP
+      (Hoac: sudo hping3 -F -P -U -p 30001 --flood $PrimaryIP | Hoac bam nut 'Tan cong La: UDP-Amp' tren UI)
+  - Client 1 phat hien 'OPEN-SET ZERO-DAY' -> Xem Local XAI -> O muc 5 chon '+ Tao & Mo rong Lop Tan cong Moi (y=4)',
+    dat ten VD: 'UDP_Amplification' -> Fine-tune 6 Epochs (tu dong mo rong Linear(64,4) -> Linear(64,5)) -> Upload .pth!
+  - Sang Cloud SOC (:8000) bam 'Tong hop Class-Incremental FedAvg' -> Ca he thong nang len 5 LOP (v3) & Hot-Reload sang Client 2!
+  - Ban cung lenh UDP/Xmas do sang Client 2 (:30002) -> Client 2 nhan dien ngay 'UDP_Amplification'!
 "@ -ForegroundColor White

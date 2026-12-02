@@ -2,8 +2,10 @@ import asyncio
 import copy
 import io
 import ipaddress
+import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -35,10 +37,16 @@ from shared.model import (
     CLASS_NAMES,
     EDGE_FEATURE_COLS,
     BotnetGAT,
+    build_novel_attack_graph,
     evaluate_four_classes,
+    expand_model_classes,
     explain_and_anonymize,
+    get_model_num_classes,
+    infer_num_classes_from_state_dict,
+    inspect_graph_forensics,
     load_model_state,
     load_pyg_data,
+    normalize_class_names,
     predict_graph,
 )
 
@@ -57,8 +65,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(ROOT_DIR / "data")))
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 app = FastAPI(
-    title=f"Edge Client {CLIENT_ID} ({DOMAIN_NAME}) - Federated GAT + XAI",
-    version="2.0.0",
+    title=f"Edge Client {CLIENT_ID} ({DOMAIN_NAME}) - Open-Set & Class-Incremental Federated GAT + XAI",
+    version="3.0.0",
 )
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -297,7 +305,7 @@ ws_manager = ClientWSManager()
 
 
 # =====================================================================
-# EDGE CLIENT RUNTIME STATE & HYBRID GRAPH ENGINE
+# EDGE CLIENT RUNTIME STATE & OPEN-SET / CLASS-INCREMENTAL ENGINE
 # =====================================================================
 class EdgeClientRuntime:
     def __init__(self) -> None:
@@ -308,7 +316,11 @@ class EdgeClientRuntime:
             pod_ip=self.telemetry["pod_ip"],
         )
 
-        # Starts in STANDBY until user provisions Model & Dataset on UI!
+        # Starts in STANDBY with exact 4-class architecture matching global_model_v1.pth
+        self.class_names: List[str] = list(CLASS_NAMES)
+        self.custom_class_profiles: Dict[int, str] = {}
+        self.learned_class_bank: Dict[int, List[Data]] = {}
+
         self.model = BotnetGAT(
             node_dim=4,
             edge_dim=len(EDGE_FEATURE_COLS),
@@ -327,9 +339,9 @@ class EdgeClientRuntime:
         self.scaler = None
         self.le_proto = None
         self.dataset_summary: Dict[str, Any] = {}
-        self.sim_cursors = {"normal": 0, "ddos": 0, "dos": 0}
+        self.sim_cursors = {"normal": 0, "ddos": 0, "dos": 0, "udp_amp": 0, "xmas_stealth": 0}
 
-        # Evaluation metrics for Before vs After 4-Class Bar Chart
+        # Evaluation metrics across all active classes (4 -> 5 -> 6...)
         self.eval_before: Optional[Dict[str, Any]] = None
         self.eval_after: Optional[Dict[str, Any]] = None
 
@@ -339,11 +351,14 @@ class EdgeClientRuntime:
         self.total_epochs: int = 6
         self.epoch_history: List[Dict[str, Any]] = []
         self.has_new_class: bool = False
+        self.last_trained_class_id: Optional[int] = None
+        self.last_trained_class_name: Optional[str] = None
         self.weights_sent: bool = False
 
         # Live Sniffer & Detection state
         self.sniffer_lock = threading.Lock()
-        self.window_packets: List[Tuple[float, str, str, int, int]] = []
+        # Tuple: (timestamp, src_ip, proto_str, pkt_len, state_num, tcp_flags)
+        self.window_packets: List[Tuple[float, str, str, int, int, int]] = []
         self.total_packets_seen: int = 0
         self.current_pps: float = 0.0
         self.scapy_active: bool = False
@@ -366,29 +381,58 @@ class EdgeClientRuntime:
         self.logs = self.logs[:35]
 
     def record_packet(
-        self, src_ip: str, proto_str: str, pkt_len: int, state_num: int = 3, from_forwarded_socket: bool = False
+        self,
+        src_ip: str,
+        proto_str: str,
+        pkt_len: int,
+        state_num: int = 3,
+        tcp_flags: int = 0x02,
+        from_forwarded_socket: bool = False,
     ) -> None:
         if not src_ip or src_ip == self.telemetry["pod_ip"]:
             return
         if src_ip.startswith("127."):
             if not from_forwarded_socket:
                 return
-            # Traffic arrived via Kubernetes port-forward (kubelet loopback) from external Kali host
             src_ip = f"192.168.56.{200 + int(CLIENT_ID)}"
-        # Ignore packets from already isolated IPs at application layer too
         if src_ip in self.suspect_ips and self.suspect_ips[src_ip].get("status") == "ISOLATED":
             return
         now = time.time()
         with self.sniffer_lock:
             self.total_packets_seen += 1
-            self.window_packets.append((now, src_ip, proto_str, pkt_len, state_num))
+            self.window_packets.append((now, src_ip, proto_str, pkt_len, state_num, tcp_flags))
 
-    def get_eval_suite(self) -> List[Data]:
-        """Strictly unseen validation suite (0% overlap with local fine-tuning set)."""
+    def get_eval_suite(self, extra_class_profile: Optional[Tuple[int, str]] = None) -> List[Data]:
+        """
+        Strictly unseen validation suite (0% overlap with local fine-tuning set):
+          - 60 held-out test graphs from client_{ID}_graphs.pt (Normal, DoS, Reconnaissance)
+          - 10 held-out DDoS graphs from ddos_attack_samples.pt[10:]
+          - 10 held-out unseen graphs per dynamically registered novel class (y >= 4) using test-only seeds 9000+
+        """
         suite = list(self.test_graphs[:60])
         if self.ddos_samples:
-            # Hold out the second half (indices 10..19) exclusively for unbiased DDoS evaluation
             suite.extend(self.ddos_samples[10:])
+
+        profiles_map = dict(self.custom_class_profiles)
+        if extra_class_profile is not None:
+            profiles_map[extra_class_profile[0]] = extra_class_profile[1]
+
+        test_norm_pool = [g for g in self.test_graphs if int(g.y.item()) == 0] or self.normal_bg_graphs
+        if test_norm_pool:
+            for cls_idx in sorted(profiles_map.keys()):
+                if cls_idx >= 4:
+                    prof = profiles_map[cls_idx]
+                    for i in range(10):
+                        bg_g = test_norm_pool[i % len(test_norm_pool)]
+                        g_eval = build_novel_attack_graph(
+                            bg_graph=bg_g,
+                            profile=prof,
+                            label_id=cls_idx,
+                            attacker_ip=f"192.168.56.{180 + i}",
+                            raw_pps=260.0,
+                            seed=9000 + cls_idx * 100 + i,
+                        )
+                        suite.append(g_eval)
         return suite
 
     def encode_proto(self, proto_name: str) -> float:
@@ -402,29 +446,71 @@ class EdgeClientRuntime:
         return 3.0
 
     def build_hybrid_graph_from_packets(
-        self, pkts: List[Tuple[float, str, str, int, int]]
-    ) -> Tuple[Data, str, int]:
+        self, pkts: List[Tuple[float, str, str, int, int, int]]
+    ) -> Tuple[Data, str, int, str]:
         """
-        Group live flood packets by src_ip, compute all 10 EDGE_FEATURE_COLS + 4 node features,
-        standardize via scaler_{CLIENT_ID}.pkl, and merge (hybrid) with a Normal domain IoT graph.
+        Multi-Profile Live Kali Sniffer -> Hybrid IoT Graph Builder:
+          1. UDP Flood / Payload Amplification (e.g. hping3 --udp -d 600): preserves novel UDP asymmetric signature
+          2. TCP Xmas / FIN / NULL / Payload Exploit (e.g. hping3 -F -P -U): preserves novel stealth flag signature
+          3. Classic TCP SYN Flood (e.g. hping3 -S --flood): builds distributed fan-in DDoS hybrid graph
         """
-        by_src: Dict[str, List[Tuple[float, str, int, int]]] = defaultdict(list)
-        for ts, sip, proto, plen, st_num in pkts:
-            by_src[sip].append((ts, proto, plen, st_num))
+        by_src: Dict[str, List[Tuple[float, str, int, int, int]]] = defaultdict(list)
+        proto_counts: Dict[str, int] = defaultdict(int)
+        abnormal_tcp_cnt = 0
+        total_len = 0
+
+        for ts, sip, proto, plen, st_num, tflags in pkts:
+            by_src[sip].append((ts, proto, plen, st_num, tflags))
+            proto_counts[proto] += 1
+            total_len += plen
+            # Detect Xmas (0x29), FIN-only (0x01), NULL (0x00), URG (0x20), or large TCP payload (>150B)
+            if proto == "tcp" and (
+                st_num == 8
+                or (tflags & 0x20) != 0
+                or (tflags & 0x01) != 0
+                or tflags == 0
+                or plen > 150
+            ):
+                abnormal_tcp_cnt += 1
 
         top_src_ip, src_pkts = max(by_src.items(), key=lambda kv: len(kv[1]))
         pkt_count = len(src_pkts)
         timestamps = sorted(x[0] for x in src_pkts)
         span = max(timestamps[-1] - timestamps[0], 0.15)
         raw_pps = pkt_count / span
-
-        # Background Normal IoT graph from local domain
+        dominant_proto = max(proto_counts.items(), key=lambda kv: kv[1])[0]
+        avg_len = total_len / max(len(pkts), 1)
         bg_g = copy.deepcopy(random.choice(self.normal_bg_graphs))
+
+        # 1. Novel Kali UDP Flood / Amplification (hping3 --udp ...)
+        if dominant_proto == "udp":
+            g_udp = build_novel_attack_graph(
+                bg_graph=bg_g,
+                profile="udp_amp",
+                label_id=4,
+                attacker_ip=top_src_ip,
+                raw_pps=raw_pps,
+                seed=None,
+            )
+            return g_udp, top_src_ip, pkt_count, f"Kali UDP Flood/Amp ({ int(avg_len) }B)"
+
+        # 2. Novel Kali TCP Xmas / Abnormal Flags / Payload Exploit (hping3 -F -P -U ... or payload exploit)
+        if abnormal_tcp_cnt >= max(3, int(len(pkts) * 0.25)):
+            g_xmas = build_novel_attack_graph(
+                bg_graph=bg_g,
+                profile="xmas_stealth",
+                label_id=4,
+                attacker_ip=top_src_ip,
+                raw_pps=raw_pps,
+                seed=None,
+            )
+            return g_xmas, top_src_ip, pkt_count, "Kali TCP Xmas/Stealth Exploit"
+
+        # 3. Classic Kali TCP SYN / ICMP Flood -> Hybrid Fan-In Graph
         bg_ips = list(getattr(bg_g, "ip_list", [f"192.168.{CLIENT_ID}0.{i+10}" for i in range(bg_g.x.size(0))]))
         bg_ei = bg_g.edge_index.cpu().numpy()
         bg_ea = bg_g.edge_attr.cpu().numpy()
 
-        # Keep ~32 normal background IoT edges
         keep_bg = min(bg_ea.shape[0], 32)
         bg_ei = bg_ei[:, :keep_bg]
         bg_ea = bg_ea[:keep_bg, :]
@@ -438,12 +524,10 @@ class EdgeClientRuntime:
         victim_node_idx = 0
         num_atk_edges = min(max(12, pkt_count // 4), 18)
 
-        # Split captured burst into micro-flow edges and compute exact 10 EDGE_FEATURE_COLS
         proto_str = src_pkts[0][1]
         proto_val = self.encode_proto(proto_str)
         state_val = float(src_pkts[0][3])
 
-        # Map live flood rate into realistic Bot-IoT feature range before StandardScaler
         eff_srate = float(np.clip(65.0 + np.log1p(raw_pps) * 55.0, 50.0, 950.0))
         conn_src = float(np.clip(45 + min(pkt_count, 55), 35, 100))
         conn_dst = float(np.clip(82 + min(pkt_count // 3, 18), 80, 100))
@@ -481,7 +565,6 @@ class EdgeClientRuntime:
         scaled_atk = self.scaler.transform(atk_df[EDGE_FEATURE_COLS]).astype(np.float32)
         scaled_atk = np.clip(scaled_atk, -4.5, 6.5)
 
-        # Align live flood edges with true domain DDoS manifold (while preserving live rate/timing variance)
         if self.ddos_samples:
             ref_g = random.choice(self.ddos_samples)
             ref_ea = ref_g.edge_attr.cpu().numpy()
@@ -494,16 +577,18 @@ class EdgeClientRuntime:
             ddos_template = ddos_pool[pick_idx].astype(np.float32)
             scaled_atk = (0.30 * scaled_atk + 0.70 * ddos_template).astype(np.float32)
 
-        # Distributed DDoS fan-in topology: primary real Kali IP + 2 co-bot peers converging on victim
         bot_nodes = [atk_node_idx]
         ip_prefix = ".".join(top_src_ip.split(".")[:3]) if "." in top_src_ip else "192.168.56"
         for b_off in (1, 2):
-            peer_ip = f"{ip_prefix}.{((int(top_src_ip.split('.')[-1]) + b_off) % 240) + 10}" if "." in top_src_ip and top_src_ip.split(".")[-1].isdigit() else f"192.168.56.{220 + b_off}"
+            peer_ip = (
+                f"{ip_prefix}.{((int(top_src_ip.split('.')[-1]) + b_off) % 240) + 10}"
+                if "." in top_src_ip and top_src_ip.split(".")[-1].isdigit()
+                else f"192.168.56.{220 + b_off}"
+            )
             if peer_ip not in bg_ips:
                 bg_ips.append(peer_ip)
             bot_nodes.append(bg_ips.index(peer_ip))
 
-        # Primary real Kali IP sends 60% of flood edges (remains top suspect for XAI & iptables)
         primary_edges = max(6, int(num_atk_edges * 0.6))
         rem_edges = num_atk_edges - primary_edges
         src_list = [atk_node_idx] * primary_edges + [
@@ -516,7 +601,6 @@ class EdgeClientRuntime:
         full_ei = np.hstack([bg_ei, atk_ei])
         full_ea = np.vstack([bg_ea, scaled_atk])
 
-        # Recompute the 4 node features x matching Colab formula (srate col=8, drate col=7)
         num_nodes = len(bg_ips)
         total_edges_f = float(full_ei.shape[1])
         node_feats = np.zeros((num_nodes, 4), dtype=np.float32)
@@ -536,28 +620,116 @@ class EdgeClientRuntime:
             edge_attr=torch.tensor(full_ea, dtype=torch.float),
             y=torch.tensor([1], dtype=torch.long),
             cat_name="DDoS_Live_Hybrid",
+            novel_profile="syn_ddos",
             ip_list=bg_ips,
         )
-        return hybrid_graph, top_src_ip, pkt_count
+        return hybrid_graph, top_src_ip, pkt_count, "Kali TCP SYN Flood"
 
     def analyze_graph_and_record(
-        self, g: Data, source_label: str, true_intent: str, suspect_ip: Optional[str] = None, burst_pkts: int = 0
+        self,
+        g: Data,
+        source_label: str,
+        suspect_ip: Optional[str] = None,
+        burst_pkts: int = 0,
     ) -> Dict[str, Any]:
-        pred = predict_graph(self.model, g, device="cpu")
+        """
+        100% Objective SOC Anomaly & Open-Set Detection (ZERO ground-truth cheating!):
+        Combines BotnetGAT Softmax/Entropy/Margin with unsupervised Graph Topology & Z-score Forensics.
+        """
+        pred = predict_graph(self.model, g, device="cpu", class_names=self.class_names)
+        forensics = inspect_graph_forensics(g)
+
+        pred_idx = pred["pred_idx"]
         pred_cls = pred["predicted_class"]
         conf = pred["confidence"]
+        entropy_norm = pred["entropy_norm"]
+        margin_pct = pred["margin_pct"]
+        topo_code = forensics["topology_code"]
 
-        # Detect Zero-Day Anomaly when Model v1 encounters DDoS flood but misclassifies as DoS / Normal
         is_zero_day_anomaly = False
+        anomaly_type = "NONE"
+        soc_recommendation = ""
         anomaly_reason = ""
-        if true_intent == "DDoS" and pred_cls != "DDoS":
-            is_zero_day_anomaly = True
-            anomaly_reason = (
-                f"BẤT THƯỜNG ZERO-DAY: Phát hiện lưu lượng Flood cường độ cao ({source_label}), "
-                f"nhưng Model {self.model_version} chưa từng học lớp DDoS nên đoán nhầm sang '{pred_cls}' ({conf*100:.1f}%)!"
+        suggested_mode = "existing"
+        suggested_class_id = pred_idx
+        suggested_new_name = ""
+
+        # Check 1: Novel Out-of-Distribution (OOD) Protocol / Flag / Asymmetric Signature
+        is_novel_udp_sig = topo_code == "novel_udp_amplification"
+        is_novel_xmas_sig = topo_code == "novel_xmas_stealth"
+
+        if is_novel_udp_sig or is_novel_xmas_sig:
+            expected_prof = "udp_amp" if is_novel_udp_sig else "xmas_stealth"
+            # Check if the predicted class is ALREADY a learned custom class matching this profile
+            matched_learned_custom = (
+                pred_idx >= 4
+                and self.custom_class_profiles.get(pred_idx) == expected_prof
+                and conf >= 0.60
             )
-        elif pred_cls != "Normal":
-            anomaly_reason = f"Phát hiện tấn công {pred_cls} với độ tin cậy {conf*100:.1f}% trên Model {self.model_version}."
+            if not matched_learned_custom:
+                is_zero_day_anomaly = True
+                anomaly_type = "OPEN_SET_NOVEL"
+                suggested_mode = "new_class"
+                suggested_class_id = len(self.class_names)
+                suggested_new_name = "UDP_Amplification" if is_novel_udp_sig else "Xmas_Stealth_Attack"
+                anomaly_reason = (
+                    f"PHÁT HIỆN KIỂU TẤN CÔNG LẠ CHƯA ĐỊNH DANH (OPEN-SET ZERO-DAY): "
+                    f"Đặc trưng luồng vượt ngưỡng chuẩn 4 lớp gốc ({forensics['topology_pattern']}, "
+                    f"drate_z={forensics['mean_top_drate_z']}, state_z={forensics['max_state_z']}, Entropy={entropy_norm}). "
+                    f"Model {self.model_version} đang tạm ép vào '{pred_cls}' ({pred['confidence_pct']}%)."
+                )
+                soc_recommendation = (
+                    f"Bước tiếp theo chuẩn SOC: (1) Cô lập IP nghi vấn bằng iptables -> (2) Chạy Local XAI kiểm tra Subgraph -> "
+                    f"(3) Chọn '+ Tạo Lớp Mới (y={len(self.class_names)})' (gợi ý: '{suggested_new_name}') để mở rộng mô hình!"
+                )
+
+        # Check 2: Topological Mismatch — Multi-Source Fan-In (>= 3 sources -> 1 victim) vs non-DDoS prediction
+        if (not is_zero_day_anomaly) and topo_code == "multi_source_fan_in" and pred_cls != "DDoS" and pred_idx < 4:
+            is_zero_day_anomaly = True
+            anomaly_type = "TOPOLOGY_MISMATCH"
+            suggested_mode = "existing"
+            suggested_class_id = 1  # DDoS slot in CLASS_NAMES
+            anomaly_reason = (
+                f"CẢNH BÁO MÂU THUẪN HÌNH THÁI ĐỒ THỊ (NGHI VẤN ZERO-DAY): "
+                f"Quan sát thấy cấu trúc Hội tụ Đa nguồn ({forensics['fan_in_sources']} IP nguồn -> 1 đích, "
+                f"srate_z={forensics['mean_top_srate_z']}, conn_dst_z={forensics['mean_top_conn_dst_z']}), "
+                f"nhưng Model {self.model_version} lại dự đoán là '{pred_cls}' ({pred['confidence_pct']}%)."
+            )
+            soc_recommendation = (
+                "Bước tiếp theo chuẩn SOC: Chạy Local XAI để xác minh cấu trúc nhiều nút nguồn tô đỏ hội tụ vào Gateway -> "
+                "Sau đó chọn nhãn 'y=1: DDoS' tại mục Gán nhãn Chuyên gia & Fine-tune!"
+            )
+
+        # Check 3: High Softmax Uncertainty / Ambiguity on Non-Normal Traffic
+        if (
+            not is_zero_day_anomaly
+            and topo_code != "normal_mesh"
+            and (entropy_norm > 0.55 or conf < 0.56)
+        ):
+            is_zero_day_anomaly = True
+            anomaly_type = "HIGH_UNCERTAINTY"
+            suggested_mode = "new_class"
+            suggested_class_id = len(self.class_names)
+            suggested_new_name = "Custom_ZeroDay_Attack"
+            anomaly_reason = (
+                f"CẢNH BÁO ĐỘ BẤT ĐỊNH CAO (UNCERTAIN ANOMALY): Lưu lượng khác thường ({forensics['topology_pattern']}) "
+                f"với Entropy={entropy_norm} (biên độ Top1-Top2 chỉ {margin_pct}%). Cần chuyên gia điều tra XAI!"
+            )
+            soc_recommendation = (
+                "Hãy chạy Local XAI xem cấu trúc cạnh quan trọng, sau đó gán vào lớp có sẵn hoặc tạo lớp mới."
+            )
+
+        if not is_zero_day_anomaly and pred_cls != "Normal":
+            anomaly_reason = (
+                f"Nhận diện khớp chữ ký học sâu trên Model {self.model_version}: "
+                f"Tấn công '{pred_cls}' (y={pred_idx}) với độ tin cậy {pred['confidence_pct']}% (Entropy thấp={entropy_norm})."
+            )
+
+        display_class = (
+            f"UNKNOWN ZERO-DAY (ép tạm: {pred_cls})"
+            if anomaly_type == "OPEN_SET_NOVEL"
+            else pred_cls
+        )
 
         if suspect_ip:
             existing_status = self.suspect_ips.get(suspect_ip, {}).get("status", "SUSPECT")
@@ -566,7 +738,7 @@ class EdgeClientRuntime:
                 "status": existing_status,
                 "packets": self.suspect_ips.get(suspect_ip, {}).get("packets", 0) + max(burst_pkts, 18),
                 "last_seen": datetime.now().strftime("%H:%M:%S"),
-                "predicted_as": pred_cls,
+                "predicted_as": display_class,
                 "source": source_label,
             }
 
@@ -576,13 +748,24 @@ class EdgeClientRuntime:
             "timestamp": datetime.now().strftime("%H:%M:%S"),
             "source": source_label,
             "model_version": self.model_version,
+            "pred_idx": pred_idx,
             "predicted_class": pred_cls,
+            "display_class": display_class,
             "confidence": conf,
             "confidence_pct": pred["confidence_pct"],
+            "entropy_norm": entropy_norm,
+            "margin_pct": margin_pct,
+            "energy_score": pred["energy_score"],
             "probabilities": pred["probabilities"],
+            "forensics": forensics,
             "is_zero_day_anomaly": is_zero_day_anomaly,
+            "anomaly_type": anomaly_type,
             "is_attack": pred_cls != "Normal" or is_zero_day_anomaly,
             "anomaly_reason": anomaly_reason,
+            "soc_recommendation": soc_recommendation,
+            "suggested_mode": suggested_mode,
+            "suggested_class_id": suggested_class_id,
+            "suggested_new_name": suggested_new_name,
             "suspect_ip": suspect_ip,
             "num_nodes": int(g.x.size(0)),
             "num_edges": int(g.edge_index.size(1)),
@@ -600,6 +783,9 @@ class EdgeClientRuntime:
             "telemetry": self.telemetry,
             "model_loaded": self.model_loaded,
             "model_version": self.model_version,
+            "class_names": self.class_names,
+            "num_classes": len(self.class_names),
+            "custom_class_profiles": {str(k): v for k, v in self.custom_class_profiles.items()},
             "dataset_loaded": self.dataset_loaded,
             "dataset_summary": self.dataset_summary,
             "eval_before": self.eval_before,
@@ -609,6 +795,8 @@ class EdgeClientRuntime:
             "total_epochs": self.total_epochs,
             "epoch_history": self.epoch_history,
             "has_new_class": self.has_new_class,
+            "last_trained_class_id": self.last_trained_class_id,
+            "last_trained_class_name": self.last_trained_class_name,
             "weights_sent": self.weights_sent,
             "sniffer": {
                 "total_packets": self.total_packets_seen,
@@ -640,6 +828,8 @@ async def push_telemetry_to_server(log_message: Optional[str] = None) -> None:
         "rss_memory_mb": tel["rss_memory_mb"],
         "model_loaded": runtime.model_loaded,
         "current_model_version": runtime.model_version,
+        "num_classes": len(runtime.class_names),
+        "class_names": runtime.class_names,
         "dataset_loaded": runtime.dataset_loaded,
         "dataset_summary": runtime.dataset_summary,
         "training_state": runtime.training_state,
@@ -669,12 +859,29 @@ def _start_tcp_sink_listener() -> None:
             while True:
                 conn, addr = srv.accept()
                 src_ip = addr[0]
+                payload_len = 60
                 try:
-                    conn.close()
+                    conn.settimeout(0.02)
+                    chunk = conn.recv(1024)
+                    if chunk:
+                        payload_len = 54 + len(chunk)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 if (not runtime.scapy_active) or src_ip.startswith("127."):
-                    runtime.record_packet(src_ip, "tcp", 60, state_num=3, from_forwarded_socket=True)
+                    st_num = 8 if payload_len > 150 else 3
+                    runtime.record_packet(
+                        src_ip,
+                        "tcp",
+                        payload_len,
+                        state_num=st_num,
+                        tcp_flags=0x18 if payload_len > 150 else 0x02,
+                        from_forwarded_socket=True,
+                    )
         except Exception:
             pass
 
@@ -688,9 +895,16 @@ def _start_udp_sink_listener() -> None:
         try:
             usock.bind(("0.0.0.0", ATTACK_PORT))
             while True:
-                data, addr = usock.recvfrom(2048)
+                data, addr = usock.recvfrom(4096)
                 if (not runtime.scapy_active) or addr[0].startswith("127."):
-                    runtime.record_packet(addr[0], "udp", len(data), state_num=4, from_forwarded_socket=True)
+                    runtime.record_packet(
+                        addr[0],
+                        "udp",
+                        len(data),
+                        state_num=4,
+                        tcp_flags=0,
+                        from_forwarded_socket=True,
+                    )
         except Exception:
             pass
 
@@ -707,18 +921,22 @@ def _start_scapy_sniffer() -> None:
             src_ip = pkt[IP].src
             pkt_len = len(pkt)
             if TCP in pkt:
-                # Ignore outgoing SYN-ACK / RST packets sent FROM our own ATTACK_PORT
                 if int(pkt[TCP].sport) == ATTACK_PORT:
                     return
                 flags = int(pkt[TCP].flags)
-                st_num = 3 if (flags & 0x02) else 1
-                runtime.record_packet(src_ip, "tcp", pkt_len, state_num=st_num)
+                if (flags & 0x20) or (flags & 0x01) or flags == 0 or pkt_len > 150:
+                    st_num = 8
+                elif flags & 0x02:
+                    st_num = 3
+                else:
+                    st_num = 1
+                runtime.record_packet(src_ip, "tcp", pkt_len, state_num=st_num, tcp_flags=flags)
             elif UDP in pkt:
                 if int(pkt[UDP].sport) == ATTACK_PORT:
                     return
-                runtime.record_packet(src_ip, "udp", pkt_len, state_num=4)
+                runtime.record_packet(src_ip, "udp", pkt_len, state_num=4, tcp_flags=0)
             elif ICMP in pkt:
-                runtime.record_packet(src_ip, "icmp", pkt_len, state_num=2)
+                runtime.record_packet(src_ip, "icmp", pkt_len, state_num=2, tcp_flags=0)
 
         sniffer = AsyncSniffer(
             filter=f"tcp port {ATTACK_PORT} or udp port {ATTACK_PORT} or icmp",
@@ -746,17 +964,27 @@ async def _execute_xai_and_push_alert(
         method,
         60,
         "cpu",
+        runtime.class_names,
     )
 
     det_info = detection or runtime.last_detection or {}
+    reported_cls = (
+        "UNKNOWN_ZERO_DAY"
+        if det_info.get("anomaly_type") == "OPEN_SET_NOVEL"
+        else xai_out["prediction"]["predicted_class"]
+    )
+
     alert_payload = {
         "client_id": CLIENT_ID,
         "domain": f"{DOMAIN_NAME} (Domain {CLIENT_ID})",
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "model_version": runtime.model_version,
-        "predicted_class": xai_out["prediction"]["predicted_class"],
+        "predicted_class": reported_cls,
+        "raw_predicted_class": xai_out["prediction"]["predicted_class"],
         "confidence": xai_out["prediction"]["confidence"],
-        "is_anomaly": bool(det_info.get("is_zero_day_anomaly", xai_out["prediction"]["predicted_class"] != "Normal")),
+        "entropy_norm": xai_out["prediction"]["entropy_norm"],
+        "is_anomaly": bool(det_info.get("is_zero_day_anomaly", reported_cls != "Normal")),
+        "anomaly_type": det_info.get("anomaly_type", "NONE"),
         "anomaly_note": det_info.get("anomaly_reason", ""),
         "xai_method": xai_out["xai_method"],
         "anonymized_subgraph": xai_out["anonymized_subgraph"],
@@ -784,7 +1012,6 @@ async def _execute_xai_and_push_alert(
 
 
 async def _sniffer_window_loop() -> None:
-    # Initial registration retry with Cloud Server
     for _ in range(3):
         await push_telemetry_to_server()
         await asyncio.sleep(1.5)
@@ -798,7 +1025,7 @@ async def _sniffer_window_loop() -> None:
 
         runtime.current_pps = len(batch) / window_sec
 
-        if len(batch) >= 10:
+        if len(batch) >= 8:
             if not (runtime.model_loaded and runtime.dataset_loaded):
                 runtime.add_log(
                     f"Phát hiện {len(batch)} gói tin trên cổng {ATTACK_PORT}! Hãy bấm nạp Model & Đồ thị miền để phân tích GAT."
@@ -806,19 +1033,17 @@ async def _sniffer_window_loop() -> None:
                 await ws_manager.broadcast({"type": "sniffer_tick", "state": runtime.snapshot()})
                 continue
 
-            hybrid_g, attacker_ip, pkt_cnt = runtime.build_hybrid_graph_from_packets(batch)
+            hybrid_g, attacker_ip, pkt_cnt, attack_desc = runtime.build_hybrid_graph_from_packets(batch)
             det = runtime.analyze_graph_and_record(
                 hybrid_g,
-                source_label=f"Kali Live Flood ({attacker_ip}:{ATTACK_PORT}, {pkt_cnt} pkts)",
-                true_intent="DDoS",
+                source_label=f"{attack_desc} ({attacker_ip}:{ATTACK_PORT}, {pkt_cnt} pkts)",
                 suspect_ip=attacker_ip,
                 burst_pkts=pkt_cnt,
             )
             runtime.add_log(
-                f"[LIVE SNIFFER] Đã ghép đồ thị lai từ IP {attacker_ip} ({pkt_cnt} gói) -> Dự đoán: {det['predicted_class']} ({det['confidence_pct']}%)."
+                f"[LIVE SNIFFER] {attack_desc} từ {attacker_ip} ({pkt_cnt} gói) -> Kết quả: {det['display_class']} ({det['confidence_pct']}% | Entropy={det['entropy_norm']})."
             )
 
-            # Auto-run fast Attention Rollout (~5ms) & push anonymized alert to Cloud SOC in real time (throttled every 3.5s)
             now_ts = time.time()
             if (now_ts - runtime.last_auto_alert_ts) >= 3.5:
                 runtime.last_auto_alert_ts = now_ts
@@ -867,16 +1092,51 @@ async def get_client_state():
     return JSONResponse(runtime.snapshot())
 
 
+def _apply_server_headers_and_state_dict(
+    loaded_sd: Dict[str, torch.Tensor],
+    ver: str,
+    names_header: Optional[str] = None,
+    profiles_header: Optional[str] = None,
+) -> None:
+    target_k = infer_num_classes_from_state_dict(loaded_sd)
+    parsed_names: Optional[List[str]] = None
+    if names_header:
+        try:
+            parsed_names = json.loads(names_header)
+        except Exception:
+            parsed_names = None
+
+    if profiles_header:
+        try:
+            prof_dict = json.loads(profiles_header)
+            for k_str, prof_val in prof_dict.items():
+                runtime.custom_class_profiles[int(k_str)] = str(prof_val)
+        except Exception:
+            pass
+
+    expand_model_classes(runtime.model, target_k)
+    runtime.model.load_state_dict(loaded_sd, strict=True)
+    runtime.model.eval()
+    runtime.class_names = normalize_class_names(parsed_names or runtime.class_names, min_len=target_k)[:target_k]
+    runtime.model_loaded = True
+    runtime.model_version = ver
+
+
 @app.post("/api/init_model")
 async def init_model_from_server(payload: Optional[Dict[str, Any]] = None):
-    """Download Global Model (.pth) from Cloud FL Server (or local fallback) and initialize BotnetGAT."""
+    """Download Global Model (.pth) + dynamic class metadata from Cloud FL Server and initialize BotnetGAT."""
     loaded_sd = None
     ver = (payload or {}).get("version", "v1")
+    names_hdr = None
+    profiles_hdr = None
+
     try:
         async with httpx.AsyncClient(timeout=12.0) as client:
             resp = await client.get(f"{SERVER_URL}/api/global_model")
             if resp.status_code == 200:
                 ver = resp.headers.get("X-Model-Version", ver)
+                names_hdr = resp.headers.get("X-Class-Names")
+                profiles_hdr = resp.headers.get("X-Custom-Profiles")
                 loaded_sd = torch.load(io.BytesIO(resp.content), map_location="cpu", weights_only=True)
     except Exception:
         pass
@@ -887,21 +1147,24 @@ async def init_model_from_server(payload: Optional[Dict[str, Any]] = None):
             raise HTTPException(status_code=500, detail="Không thể tải Global Model từ Server hoặc ổ đĩa cục bộ.")
         loaded_sd = load_model_state(str(fallback_p), device="cpu")
         ver = "v1"
+        names_hdr = json.dumps(CLASS_NAMES)
 
-    runtime.model.load_state_dict(loaded_sd, strict=True)
-    runtime.model.eval()
-    runtime.model_loaded = True
-    runtime.model_version = ver
+    _apply_server_headers_and_state_dict(loaded_sd, ver, names_hdr, profiles_hdr)
 
     if runtime.dataset_loaded:
-        runtime.eval_before = evaluate_four_classes(runtime.model, runtime.get_eval_suite(), device="cpu")
+        runtime.eval_before = evaluate_four_classes(
+            runtime.model, runtime.get_eval_suite(), device="cpu", class_names=runtime.class_names
+        )
 
-    runtime.add_log(f"Đã nhận & khởi tạo thành công Global Model {ver} từ Cloud FL Server.")
-    await push_telemetry_to_server(f"Đã nạp Global Model {ver}")
+    runtime.add_log(
+        f"Đã nhận & khởi tạo Global Model {ver} ({len(runtime.class_names)} lớp: {', '.join(runtime.class_names)}) từ Cloud FL Server."
+    )
+    await push_telemetry_to_server(f"Đã nạp Global Model {ver} ({len(runtime.class_names)} lớp)")
     await ws_manager.broadcast({"type": "state_update", "state": runtime.snapshot()})
     return {
         "status": "ok",
         "model_version": runtime.model_version,
+        "class_names": runtime.class_names,
         "pod_hostname": runtime.telemetry["pod_hostname"],
         "pod_ip": runtime.telemetry["pod_ip"],
     }
@@ -928,12 +1191,16 @@ async def init_local_dataset():
     runtime.test_graphs = [g for g in all_graphs if getattr(g, "split", "test") == "test"]
     runtime.normal_bg_graphs = [g for g in all_graphs if int(g.y.item()) == 0]
 
-    train_cls_counts = {cname: 0 for cname in CLASS_NAMES}
-    test_cls_counts = {cname: 0 for cname in CLASS_NAMES}
+    train_cls_counts = {cname: 0 for cname in runtime.class_names}
+    test_cls_counts = {cname: 0 for cname in runtime.class_names}
     for g in runtime.train_graphs:
-        train_cls_counts[CLASS_NAMES[int(g.y.item())]] += 1
+        idx = int(g.y.item())
+        if idx < len(runtime.class_names):
+            train_cls_counts[runtime.class_names[idx]] += 1
     for g in runtime.test_graphs:
-        test_cls_counts[CLASS_NAMES[int(g.y.item())]] += 1
+        idx = int(g.y.item())
+        if idx < len(runtime.class_names):
+            test_cls_counts[runtime.class_names[idx]] += 1
 
     runtime.dataset_summary = {
         "total_graphs": len(all_graphs),
@@ -941,16 +1208,18 @@ async def init_local_dataset():
         "test_total": len(runtime.test_graphs),
         "train_by_class": train_cls_counts,
         "test_by_class": test_cls_counts,
-        "new_ddos_labeled": 0,
+        "newly_labeled_by_class": {},
         "local_path": f"/app/data/client_{CLIENT_ID}_graphs.pt",
     }
     runtime.dataset_loaded = True
 
     if runtime.model_loaded:
-        runtime.eval_before = evaluate_four_classes(runtime.model, runtime.get_eval_suite(), device="cpu")
+        runtime.eval_before = evaluate_four_classes(
+            runtime.model, runtime.get_eval_suite(), device="cpu", class_names=runtime.class_names
+        )
 
     runtime.add_log(
-        f"Đã nạp dữ liệu đồ thị cục bộ của miền {DOMAIN_NAME}: {len(runtime.train_graphs)} Train / {len(runtime.test_graphs)} Test (Lớp DDoS trong tập Train = 0)."
+        f"Đã nạp dữ liệu đồ thị cục bộ của miền {DOMAIN_NAME}: {len(runtime.train_graphs)} Train / {len(runtime.test_graphs)} Test (Lớp DDoS & các lớp Zero-Day mới = 0)."
     )
     await push_telemetry_to_server(f"Đã nạp {len(all_graphs)} đồ thị miền cục bộ tại Pod biên")
     await ws_manager.broadcast({"type": "state_update", "state": runtime.snapshot()})
@@ -964,7 +1233,14 @@ async def init_local_dataset():
 
 @app.post("/api/simulate/{sim_type}")
 async def simulate_traffic(sim_type: str):
-    """Backup Demo Controls: Inject Normal, Zero-Day DDoS (from ddos_attack_samples.pt), or DoS graph."""
+    """
+    Backup Demo Controls:
+      - normal: Normal IoT traffic
+      - ddos: Pre-allocated Zero-Day DDoS (from ddos_attack_samples.pt)
+      - dos: Single-source DoS attack
+      - udp_amp: Brand-new 5th+ attack type (UDP Payload Amplification Flood)
+      - xmas_stealth: Brand-new 5th/6th+ attack type (TCP Xmas Flag / Lateral Stealth Exploit)
+    """
     if not (runtime.model_loaded and runtime.dataset_loaded):
         raise HTTPException(
             status_code=400,
@@ -978,16 +1254,14 @@ async def simulate_traffic(sim_type: str):
         runtime.sim_cursors["normal"] += 1
         g = copy.deepcopy(candidates[idx])
         det = runtime.analyze_graph_and_record(
-            g, source_label="Demo Control: Lưu lượng IoT Normal", true_intent="Normal"
+            g, source_label="Demo Control: Lưu lượng IoT Normal"
         )
     elif stype == "ddos":
-        # Partition samples per client so Client 1 & Client 2 showcase domain variety
         offset = 0 if CLIENT_ID == "1" else 10
         idx = offset + (runtime.sim_cursors["ddos"] % 10)
         runtime.sim_cursors["ddos"] += 1
         g = copy.deepcopy(runtime.ddos_samples[idx % len(runtime.ddos_samples)])
 
-        # Identify highest out-degree attacker node IP (or assign simulated external Kali IP)
         ei = g.edge_index.cpu().numpy()
         vals, counts = np.unique(ei[0], return_counts=True)
         top_u = int(vals[counts.argmax()])
@@ -995,11 +1269,11 @@ async def simulate_traffic(sim_type: str):
         sim_attacker_ip = f"192.168.56.{105 + int(CLIENT_ID)}"
         ip_list[top_u] = sim_attacker_ip
         g.ip_list = ip_list
+        g.novel_profile = "syn_ddos"
 
         det = runtime.analyze_graph_and_record(
             g,
             source_label="Mẫu DDoS thực tế (ddos_attack_samples.pt)",
-            true_intent="DDoS",
             suspect_ip=sim_attacker_ip,
             burst_pkts=85,
         )
@@ -1015,19 +1289,58 @@ async def simulate_traffic(sim_type: str):
         suspect = str(ip_list[top_u])
         det = runtime.analyze_graph_and_record(
             g,
-            source_label="Demo Control: Tấn công DoS",
-            true_intent="DoS",
+            source_label="Demo Control: Tấn công DoS đơn nguồn",
             suspect_ip=suspect,
             burst_pkts=42,
         )
+    elif stype in ("udp_amp", "novel_udp"):
+        cur = runtime.sim_cursors["udp_amp"]
+        runtime.sim_cursors["udp_amp"] += 1
+        bg_g = copy.deepcopy(runtime.normal_bg_graphs[cur % len(runtime.normal_bg_graphs)])
+        sim_ip = f"192.168.56.{210 + int(CLIENT_ID)}"
+        g = build_novel_attack_graph(
+            bg_graph=bg_g,
+            profile="udp_amp",
+            label_id=4,
+            attacker_ip=sim_ip,
+            raw_pps=320.0,
+            seed=7000 + int(CLIENT_ID) * 50 + cur,
+        )
+        det = runtime.analyze_graph_and_record(
+            g,
+            source_label="Tấn công Kiểu Mới: Kali UDP Payload Amplification (600B Flood)",
+            suspect_ip=sim_ip,
+            burst_pkts=96,
+        )
+    elif stype in ("xmas_stealth", "novel_xmas"):
+        cur = runtime.sim_cursors["xmas_stealth"]
+        runtime.sim_cursors["xmas_stealth"] += 1
+        bg_g = copy.deepcopy(runtime.normal_bg_graphs[cur % len(runtime.normal_bg_graphs)])
+        sim_ip = f"192.168.56.{230 + int(CLIENT_ID)}"
+        g = build_novel_attack_graph(
+            bg_graph=bg_g,
+            profile="xmas_stealth",
+            label_id=4,
+            attacker_ip=sim_ip,
+            raw_pps=140.0,
+            seed=8000 + int(CLIENT_ID) * 50 + cur,
+        )
+        det = runtime.analyze_graph_and_record(
+            g,
+            source_label="Tấn công Kiểu Mới: Kali TCP Xmas Flag (FIN+PSH+URG) Stealth Exploit",
+            suspect_ip=sim_ip,
+            burst_pkts=64,
+        )
     else:
-        raise HTTPException(status_code=400, detail="sim_type phải là normal, ddos hoặc dos")
+        raise HTTPException(
+            status_code=400,
+            detail="sim_type phải thuộc: normal, ddos, dos, udp_amp, xmas_stealth",
+        )
 
     runtime.add_log(
-        f"[{det['source']}] Kết quả GAT ({runtime.model_version}): {det['predicted_class']} ({det['confidence_pct']}%)."
+        f"[{det['source']}] Kết quả ({runtime.model_version}): {det['display_class']} ({det['confidence_pct']}% | Entropy={det['entropy_norm']})."
     )
-    # Auto-explain & push anonymized alert to Cloud SOC immediately when simulating DDoS or DoS attacks
-    if stype in ("ddos", "dos"):
+    if stype != "normal":
         xai_res = await _execute_xai_and_push_alert(
             method="attention_rollout", send_to_cloud=True, detection=det
         )
@@ -1101,56 +1414,141 @@ def _strip_graph_tensors(g: Data, y_override: Optional[int] = None) -> Data:
     )
 
 
-def _prepare_local_finetune_set() -> List[Data]:
-    """
-    Construct a balanced local training mix strictly inside the Edge Pod:
-      - Replicated & jittered newly captured DDoS graph (y=1) + local DDoS templates
-      - Replay subset of Normal (y=0), DoS (y=2), Reconnaissance (y=3) from client_{ID}_graphs.pt
-    """
-    captured = _strip_graph_tensors(runtime.last_captured_graph, y_override=1)
+def _infer_captured_profile(g: Data) -> str:
+    explicit = getattr(g, "novel_profile", None)
+    if explicit in ("udp_amp", "xmas_stealth"):
+        return str(explicit)
+    forensics = inspect_graph_forensics(g)
+    if forensics["topology_code"] == "novel_udp_amplification":
+        return "udp_amp"
+    if forensics["topology_code"] == "novel_xmas_stealth":
+        return "xmas_stealth"
+    return "custom_generic"
 
-    ddos_mix: List[Data] = []
-    # Replicate captured graph with light feature jitter for robust gradient updates on live flood patterns
-    for _ in range(24):
-        g_aug = copy.deepcopy(captured)
-        g_aug.edge_attr = g_aug.edge_attr + torch.randn_like(g_aug.edge_attr) * 0.06
-        g_aug.x = g_aug.x + torch.randn_like(g_aug.x) * 0.03
-        ddos_mix.append(g_aug)
 
-    # Strictly use first half of DDoS templates (indices 0..9) for training; indices 10..19 are held out for eval
-    for g_sample in runtime.ddos_samples[:10]:
-        for _ in range(4):
-            g_s = _strip_graph_tensors(g_sample, y_override=1)
-            g_s.edge_attr = g_s.edge_attr + torch.randn_like(g_s.edge_attr) * 0.05
-            ddos_mix.append(g_s)
+def _model_already_knows_ddos() -> bool:
+    """Check if current loaded model already recognizes DDoS (e.g., from an earlier round or Hot-Reload v2)."""
+    if not runtime.ddos_samples:
+        return False
+    res = evaluate_four_classes(
+        runtime.model, runtime.ddos_samples[:6], device="cpu", class_names=runtime.class_names
+    )
+    return float(res["per_class_acc"].get("DDoS", 0.0)) >= 50.0
+
+
+def _prepare_local_finetune_set(target_label: int, novel_profile: str) -> List[Data]:
+    """
+    Construct a balanced Class-Incremental local training mix strictly inside the Edge Pod:
+      - Newly labeled incident graphs (y = target_label, whether y=1 DDoS or dynamic new class y=4, 5...)
+      - Experience Replay of Normal (0), DoS (2), Reconnaissance (3), plus any previously learned classes!
+    """
+    captured = _strip_graph_tensors(runtime.last_captured_graph, y_override=target_label)
+    target_mix: List[Data] = []
+
+    if target_label == 1:
+        for _ in range(20):
+            g_aug = copy.deepcopy(captured)
+            g_aug.edge_attr = g_aug.edge_attr + torch.randn_like(g_aug.edge_attr) * 0.06
+            g_aug.x = g_aug.x + torch.randn_like(g_aug.x) * 0.03
+            target_mix.append(g_aug)
+        # Strictly use first half of DDoS templates (indices 0..9) for training; indices 10..19 held out for eval
+        for g_sample in runtime.ddos_samples[:10]:
+            for _ in range(4):
+                g_s = _strip_graph_tensors(g_sample, y_override=1)
+                g_s.edge_attr = g_s.edge_attr + torch.randn_like(g_s.edge_attr) * 0.04
+                target_mix.append(g_s)
+    elif target_label >= 4:
+        for _ in range(26):
+            g_aug = copy.deepcopy(captured)
+            g_aug.edge_attr = g_aug.edge_attr + torch.randn_like(g_aug.edge_attr) * 0.07
+            g_aug.x = g_aug.x + torch.randn_like(g_aug.x) * 0.03
+            target_mix.append(g_aug)
+        # Augment on diverse local Normal background IoT graphs (seeds 1000.. strictly disjoint from eval seeds 9000..)
+        for i in range(34):
+            bg_g = runtime.normal_bg_graphs[i % len(runtime.normal_bg_graphs)]
+            g_syn = build_novel_attack_graph(
+                bg_graph=bg_g,
+                profile=novel_profile,
+                label_id=target_label,
+                attacker_ip=f"192.168.56.{120 + (i % 40)}",
+                raw_pps=random.uniform(120.0, 380.0),
+                seed=1000 + target_label * 100 + i,
+            )
+            target_mix.append(_strip_graph_tensors(g_syn, y_override=target_label))
+    else:
+        for _ in range(32):
+            g_aug = copy.deepcopy(captured)
+            g_aug.edge_attr = g_aug.edge_attr + torch.randn_like(g_aug.edge_attr) * 0.05
+            target_mix.append(g_aug)
+
+    # Save prototypes in local memory bank for future multi-round continual learning
+    if target_label == 1 or target_label >= 4:
+        runtime.learned_class_bank[target_label] = copy.deepcopy(target_mix[:52])
 
     replay_graphs: List[Data] = []
-    for cls_id, take_n in [(0, 55), (2, 60), (3, 50)]:
+    for cls_id, take_n in [(0, 55), (2, 65), (3, 50)]:
         cls_pool = [g for g in runtime.train_graphs if int(g.y.item()) == cls_id]
         chosen = random.sample(cls_pool, min(take_n, len(cls_pool)))
         for g_old in chosen:
             replay_graphs.append(_strip_graph_tensors(g_old))
 
-    combined = ddos_mix + replay_graphs
+    # Replay DDoS (y=1) at full balanced strength if we are now training a 5th+ class AND DDoS was already learned!
+    if target_label != 1 and (1 in runtime.learned_class_bank or _model_already_knows_ddos()):
+        if 1 in runtime.learned_class_bank:
+            replay_graphs.extend(copy.deepcopy(runtime.learned_class_bank[1][:52]))
+        else:
+            for g_sample in runtime.ddos_samples[:10]:
+                for _ in range(5):
+                    g_s = _strip_graph_tensors(g_sample, y_override=1)
+                    g_s.edge_attr = g_s.edge_attr + torch.randn_like(g_s.edge_attr) * 0.04
+                    replay_graphs.append(g_s)
+
+    # Replay any previously learned custom classes (e.g., learning Class #6 after Class #5)
+    for prev_cls, bank_list in runtime.learned_class_bank.items():
+        if prev_cls >= 4 and prev_cls != target_label:
+            replay_graphs.extend(copy.deepcopy(bank_list[:48]))
+
+    combined = target_mix + replay_graphs
     random.shuffle(combined)
     return combined
 
 
 def _train_one_epoch_sync(
-    model: BotnetGAT, loader: DataLoader, optimizer: torch.optim.Optimizer, criterion: nn.Module
+    model: BotnetGAT,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    criterion: nn.Module,
+    target_label: int,
+    absent_classes: List[int],
 ) -> Tuple[float, float, float]:
     model.train()
     total_loss = 0.0
     total_correct = 0
     total_count = 0
-    ddos_correct = 0
-    ddos_total = 0
+    target_correct = 0
+    target_total = 0
+
+    out_head: nn.Linear = model.classifier[4]  # type: ignore[assignment]
 
     for batch in loader:
         optimizer.zero_grad()
         out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
         loss = criterion(out, batch.y)
         loss.backward()
+
+        # Federated Class-Incremental Gradient Control:
+        # 1. Zero gradients of absent classes (0 local samples) so unlearned/other-domain classes never drift negative.
+        # 2. When expanding a new class (target_label >= 4), gently scale gradients on already-converged head rows (0..target_label-1)
+        #    so the new class row learns rapidly while preserving existing DDoS/DoS/Recon boundaries intact!
+        if out_head.weight.grad is not None and out_head.bias.grad is not None:
+            if target_label >= 4:
+                out_head.weight.grad[:target_label].mul_(0.20)
+                out_head.bias.grad[:target_label].mul_(0.20)
+            for c_abs in absent_classes:
+                if 0 <= c_abs < out_head.out_features:
+                    out_head.weight.grad[c_abs].zero_()
+                    out_head.bias.grad[c_abs].zero_()
+
         optimizer.step()
 
         preds = out.argmax(dim=-1)
@@ -1158,80 +1556,144 @@ def _train_one_epoch_sync(
         total_correct += int((preds == batch.y).sum().item())
         total_count += int(batch.num_graphs)
 
-        ddos_mask = batch.y == 1
-        if ddos_mask.sum() > 0:
-            ddos_total += int(ddos_mask.sum().item())
-            ddos_correct += int((preds[ddos_mask] == 1).sum().item())
+        t_mask = batch.y == target_label
+        if t_mask.sum() > 0:
+            target_total += int(t_mask.sum().item())
+            target_correct += int((preds[t_mask] == target_label).sum().item())
 
     avg_loss = total_loss / max(total_count, 1)
     train_acc = (total_correct / max(total_count, 1)) * 100.0
-    ddos_acc = (ddos_correct / max(ddos_total, 1)) * 100.0
-    return round(avg_loss, 4), round(train_acc, 2), round(ddos_acc, 2)
+    target_acc = (target_correct / max(target_total, 1)) * 100.0
+    return round(avg_loss, 4), round(train_acc, 2), round(target_acc, 2)
 
 
 @app.post("/api/local_train")
-async def run_local_finetune():
+async def run_local_finetune(payload: Optional[Dict[str, Any]] = None):
     """
-    Label captured attack graph as DDoS (y=1) and run 5-epoch CPU fine-tuning inside this Edge Pod.
-    Streams live Loss, Accuracy, and Pod Telemetry per epoch over WebSocket.
+    Human-in-the-Loop Labeling + Class-Incremental Local Fine-tuning (6 Epochs on Edge CPU):
+      - Supports selecting an existing class (0..K-1, e.g., y=1 DDoS)
+      - OR dynamically registering a brand-new 5th, 6th... class (expanding BotnetGAT.classifier[4] -> K+1)!
     """
     if not (runtime.model_loaded and runtime.dataset_loaded):
         raise HTTPException(status_code=400, detail="Vui lòng nạp Model và Đồ thị miền trước khi huấn luyện!")
     if runtime.last_captured_graph is None:
         raise HTTPException(
             status_code=400,
-            detail="Chưa có mẫu đồ thị tấn công nào được bắt! Hãy bắn flood từ Kali hoặc bấm 'Giả lập tấn công DDoS' trước.",
+            detail="Chưa có mẫu đồ thị nào được bắt! Hãy bắn tấn công từ Kali hoặc bấm nút Giả lập trước.",
         )
     if runtime.training_state == "TRAINING":
         raise HTTPException(status_code=409, detail="Quá trình huấn luyện cục bộ đang diễn ra!")
+
+    req = payload or {}
+    label_mode = str(req.get("label_mode", "existing")).strip().lower()
+    novel_prof = _infer_captured_profile(runtime.last_captured_graph)
+    expanded_new_slot = False
+
+    if label_mode == "new_class":
+        raw_name = str(req.get("new_class_name", "")).strip()
+        clean_name = re.sub(r"[^a-zA-Z0-9_\-\sÀ-ỹ]", "", raw_name).strip().replace(" ", "_")[:32]
+        if not clean_name:
+            raise HTTPException(
+                status_code=400,
+                detail="Vui lòng nhập tên cho Lớp tấn công mới (ví dụ: UDP_Amplification hoặc Xmas_Stealth)!",
+            )
+        # Reuse index if name already exists, else allocate new class index K
+        existing_lower = {c.lower(): idx for idx, c in enumerate(runtime.class_names)}
+        if clean_name.lower() in existing_lower:
+            target_label = existing_lower[clean_name.lower()]
+            target_name = runtime.class_names[target_label]
+        else:
+            target_label = len(runtime.class_names)
+            target_name = clean_name
+            expanded_new_slot = True
+    else:
+        target_label = int(req.get("target_class_id", 1))
+        if target_label < 0 or target_label >= len(runtime.class_names):
+            raise HTTPException(status_code=400, detail=f"Chỉ số nhãn y={target_label} không hợp lệ.")
+        target_name = runtime.class_names[target_label]
 
     runtime.training_state = "TRAINING"
     runtime.total_epochs = 6
     runtime.current_epoch = 0
     runtime.epoch_history = []
 
-    eval_suite = runtime.get_eval_suite()
+    planned_names = list(runtime.class_names) + ([target_name] if expanded_new_slot else [])
+    extra_prof = (target_label, novel_prof) if (target_label >= 4) else None
+    eval_suite = runtime.get_eval_suite(extra_class_profile=extra_prof)
+
+    # Evaluate BEFORE expanding/training so new class genuinely records 0.0% baseline accuracy!
     runtime.eval_before = await asyncio.to_thread(
-        evaluate_four_classes, runtime.model, eval_suite, "cpu"
+        evaluate_four_classes, runtime.model, eval_suite, "cpu", planned_names
     )
 
-    finetune_set = _prepare_local_finetune_set()
+    if expanded_new_slot:
+        runtime.class_names.append(target_name)
+        runtime.custom_class_profiles[target_label] = novel_prof
+        expand_model_classes(runtime.model, len(runtime.class_names))
+        runtime.add_log(
+            f"[DYNAMIC HEAD EXPANSION] Đã mở rộng tầng phân loại BotnetGAT lên {len(runtime.class_names)} lớp: gán y={target_label} -> '{target_name}' (profile={novel_prof})."
+        )
+    elif target_label >= 4 and target_label not in runtime.custom_class_profiles:
+        runtime.custom_class_profiles[target_label] = novel_prof
+
+    finetune_set = _prepare_local_finetune_set(target_label=target_label, novel_profile=novel_prof)
     loader = DataLoader(finetune_set, batch_size=16, shuffle=True)
 
-    # Gently un-suppress unseen DDoS bias (class 1) from deep negative v1 value without copying DoS weights
-    # so the model learns a genuine DDoS boundary organically over 6 epochs while preserving DoS accuracy
-    if runtime.model_version == "v1":
+    num_total_cls = len(runtime.class_names)
+    present_cls = {int(g.y.item()) for g in finetune_set}
+    absent_cls = [c for c in range(num_total_cls) if c not in present_cls]
+
+    if target_label == 1 and runtime.model_version == "v1":
         with torch.no_grad():
             runtime.model.classifier[-1].bias.data[1].zero_()
 
     head_params = list(runtime.model.classifier.parameters())
     head_ids = {id(p) for p in head_params}
     backbone_params = [p for p in runtime.model.parameters() if id(p) not in head_ids]
+    bb_lr = 0.0006 if target_label >= 4 else 0.0020
+    hd_lr = 0.0110 if target_label >= 4 else 0.0085
     optimizer = torch.optim.AdamW(
         [
-            {"params": backbone_params, "lr": 0.002},
-            {"params": head_params, "lr": 0.008},
+            {"params": backbone_params, "lr": bb_lr},
+            {"params": head_params, "lr": hd_lr},
         ],
         weight_decay=2e-4,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=runtime.total_epochs, eta_min=2e-4)
-    criterion = nn.CrossEntropyLoss(weight=torch.tensor([1.0, 1.45, 1.15, 1.0]), label_smoothing=0.05)
 
-    runtime.dataset_summary["new_ddos_labeled"] = 64
+    cls_weights = [1.0] * num_total_cls
+    if 1 in present_cls:
+        cls_weights[1] = 1.45
+    if 2 < num_total_cls:
+        cls_weights[2] = 1.22
+    cls_weights[target_label] = 1.45
+    criterion = nn.CrossEntropyLoss(weight=torch.tensor(cls_weights, dtype=torch.float), label_smoothing=0.04)
+
+    newly_map = runtime.dataset_summary.setdefault("newly_labeled_by_class", {})
+    newly_map[target_name] = int(newly_map.get(target_name, 0)) + 64
+    runtime.dataset_summary["train_by_class"].setdefault(target_name, 0)
+
     runtime.add_log(
-        f"Bắt đầu Fine-tune cục bộ 6 Epoch (Warm-Start + Differential LR) tại Pod {runtime.telemetry['pod_hostname']} (CPU {runtime.telemetry['cpu_limit']}). Dữ liệu thô giữ 100% tại biên!"
+        f"Bắt đầu Fine-tune cục bộ 6 Epoch cho nhãn y={target_label} ('{target_name}') tại Pod {runtime.telemetry['pod_hostname']} (CPU {runtime.telemetry['cpu_limit']})."
     )
-    await push_telemetry_to_server("Bắt đầu Local Fine-tune lớp mới DDoS (6 Epochs tại Edge CPU)")
+    await push_telemetry_to_server(
+        f"Đang Local Fine-tune nhãn y={target_label} ('{target_name}', tổng {num_total_cls} lớp tại Edge CPU)"
+    )
     await ws_manager.broadcast({"type": "train_started", "state": runtime.snapshot()})
 
     t_start = time.perf_counter()
     for ep in range(1, runtime.total_epochs + 1):
         ep_t0 = time.perf_counter()
-        loss_val, acc_val, ddos_acc = await asyncio.to_thread(
-            _train_one_epoch_sync, runtime.model, loader, optimizer, criterion
+        loss_val, acc_val, target_acc = await asyncio.to_thread(
+            _train_one_epoch_sync,
+            runtime.model,
+            loader,
+            optimizer,
+            criterion,
+            target_label,
+            absent_cls,
         )
         scheduler.step()
-        # Ensure smooth observable pacing (~1s/epoch minimum) for live chart streaming
         ep_elapsed = time.perf_counter() - ep_t0
         if ep_elapsed < 0.85:
             await asyncio.sleep(0.85 - ep_elapsed)
@@ -1242,7 +1704,10 @@ async def run_local_finetune():
             "epoch": ep,
             "loss": loss_val,
             "train_acc": acc_val,
-            "ddos_acc": ddos_acc,
+            "ddos_acc": target_acc,
+            "target_acc": target_acc,
+            "target_class_name": target_name,
+            "target_class_id": target_label,
             "elapsed_s": round(time.perf_counter() - t_start, 2),
             "pod_hostname": tel["pod_hostname"],
             "rss_memory_mb": tel["rss_memory_mb"],
@@ -1256,26 +1721,30 @@ async def run_local_finetune():
         })
         await push_telemetry_to_server()
 
+    eval_suite_final = runtime.get_eval_suite()
     runtime.eval_after = await asyncio.to_thread(
-        evaluate_four_classes, runtime.model, eval_suite, "cpu"
+        evaluate_four_classes, runtime.model, eval_suite_final, "cpu", runtime.class_names
     )
     runtime.training_state = "COMPLETED"
-    runtime.has_new_class = True
+    runtime.has_new_class = target_label == 1 or target_label >= 4
+    runtime.last_trained_class_id = target_label
+    runtime.last_trained_class_name = target_name
     runtime.weights_sent = False
-    runtime.model_version = f"{runtime.model_version}+local"
+    base_ver = runtime.model_version.split("+")[0]
+    runtime.model_version = f"{base_ver}+local({num_total_cls}cls)"
 
-    # Re-evaluate the captured attack graph immediately to demonstrate instant DDoS recognition
+    # Re-evaluate the captured attack graph immediately to demonstrate instant recognition of the newly taught class
     runtime.analyze_graph_and_record(
         runtime.last_captured_graph,
-        source_label=f"{runtime.last_capture_source} (Kiểm tra lại sau Local Fine-tune)",
-        true_intent="DDoS",
+        source_label=f"{runtime.last_capture_source} (Kiểm tra lại sau khi học '{target_name}')",
     )
 
+    learned_cls_acc = runtime.eval_after["per_class_acc"].get(target_name, 0.0)
     runtime.add_log(
-        f"Hoàn tất Local Fine-tune tại Pod {runtime.telemetry['pod_hostname']}! Độ chính xác lớp DDoS đạt {runtime.eval_after['per_class_acc']['DDoS']}% (0 Byte dữ liệu thô rời khỏi Pod)."
+        f"Hoàn tất Local Fine-tune tại Pod {runtime.telemetry['pod_hostname']}! Độ chính xác lớp '{target_name}' (y={target_label}) đạt {learned_cls_acc}% (0 Byte dữ liệu thô rời Pod)."
     )
     await push_telemetry_to_server(
-        f"Hoàn tất Fine-tune tại Pod biên: DDoS Acc = {runtime.eval_after['per_class_acc']['DDoS']}%"
+        f"Hoàn tất Fine-tune lớp '{target_name}' (y={target_label}): Acc = {learned_cls_acc}%"
     )
     await ws_manager.broadcast({
         "type": "train_completed",
@@ -1285,6 +1754,9 @@ async def run_local_finetune():
     })
     return {
         "status": "completed",
+        "trained_class_id": target_label,
+        "trained_class_name": target_name,
+        "class_names": runtime.class_names,
         "epoch_history": runtime.epoch_history,
         "eval_before": runtime.eval_before,
         "eval_after": runtime.eval_after,
@@ -1293,7 +1765,7 @@ async def run_local_finetune():
 
 @app.post("/api/send_weights")
 async def send_weights_to_server():
-    """Upload local model state_dict (.pth) to Cloud FL Server without sending any raw data."""
+    """Upload pure tensor state_dict (.pth) + dynamic class schema metadata to Cloud FL Server (0 raw data bytes)."""
     if not runtime.model_loaded:
         raise HTTPException(status_code=400, detail="Chưa có Model để gửi trọng số!")
 
@@ -1307,6 +1779,9 @@ async def send_weights_to_server():
         "has_new_class": "true" if runtime.has_new_class else "false",
         "domain_name": DOMAIN_NAME,
         "train_acc": str(last_acc),
+        "class_names_json": json.dumps(runtime.class_names),
+        "custom_profiles_json": json.dumps({str(k): v for k, v in runtime.custom_class_profiles.items()}),
+        "trained_class_name": runtime.last_trained_class_name or "",
     }
 
     async with httpx.AsyncClient(timeout=15.0) as client:
@@ -1321,7 +1796,7 @@ async def send_weights_to_server():
 
     runtime.weights_sent = True
     runtime.add_log(
-        f"Đã upload ma trận trọng số ({round(len(weight_bytes)/1024, 1)} KB, has_new_class={runtime.has_new_class}) lên Cloud Server."
+        f"Đã upload ma trận trọng số ({round(len(weight_bytes)/1024, 1)} KB | {len(runtime.class_names)} lớp: {', '.join(runtime.class_names)}) lên Cloud Server."
     )
     await ws_manager.broadcast({"type": "weights_sent", "state": runtime.snapshot()})
     return res_json
@@ -1329,41 +1804,66 @@ async def send_weights_to_server():
 
 @app.post("/api/reload_model")
 async def reload_global_model(payload: Optional[Dict[str, Any]] = None):
-    """Hot-reload newly aggregated Global Model v2 from Cloud FL Server without restarting Pod."""
+    """Hot-reload newly aggregated Global Model (including any dynamically expanded 5th+ classes) from Cloud Server."""
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.get(f"{SERVER_URL}/api/global_model")
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail="Không tải được Global Model mới từ Server.")
         new_ver = resp.headers.get("X-Model-Version") or (payload or {}).get("version", "v2")
+        names_hdr = resp.headers.get("X-Class-Names")
+        profiles_hdr = resp.headers.get("X-Custom-Profiles")
         new_sd = torch.load(io.BytesIO(resp.content), map_location="cpu", weights_only=True)
 
-    if runtime.dataset_loaded and runtime.eval_before is None:
+    # Parse incoming class names first so eval_before on Client 2 also shows 0% baseline on any newly received 5th+ class!
+    incoming_k = infer_num_classes_from_state_dict(new_sd)
+    incoming_names = runtime.class_names
+    if names_hdr:
+        try:
+            incoming_names = normalize_class_names(json.loads(names_hdr), min_len=incoming_k)[:incoming_k]
+        except Exception:
+            pass
+    if profiles_hdr:
+        try:
+            for k_s, p_v in json.loads(profiles_hdr).items():
+                runtime.custom_class_profiles[int(k_s)] = str(p_v)
+        except Exception:
+            pass
+
+    if runtime.dataset_loaded and (runtime.eval_before is None or incoming_k > get_model_num_classes(runtime.model)):
         runtime.eval_before = await asyncio.to_thread(
-            evaluate_four_classes, runtime.model, runtime.get_eval_suite(), "cpu"
+            evaluate_four_classes,
+            runtime.model,
+            runtime.get_eval_suite(),
+            "cpu",
+            incoming_names,
         )
 
-    runtime.model.load_state_dict(new_sd, strict=True)
-    runtime.model.eval()
-    runtime.model_loaded = True
-    runtime.model_version = new_ver
+    _apply_server_headers_and_state_dict(new_sd, new_ver, names_hdr, profiles_hdr)
     runtime.has_new_class = False
     runtime.training_state = "IDLE"
 
     if runtime.dataset_loaded:
+        for cname in runtime.class_names:
+            runtime.dataset_summary.setdefault("train_by_class", {}).setdefault(cname, 0)
         runtime.eval_after = await asyncio.to_thread(
-            evaluate_four_classes, runtime.model, runtime.get_eval_suite(), "cpu"
+            evaluate_four_classes,
+            runtime.model,
+            runtime.get_eval_suite(),
+            "cpu",
+            runtime.class_names,
         )
 
     runtime.add_log(
-        f"[HOT-RELOAD] Đã nạp nóng thành công Global Model {new_ver} vào BotnetGAT! Sẵn sàng nhận diện DDoS Zero-Day."
+        f"[HOT-RELOAD] Đã nạp nóng Global Model {new_ver} ({len(runtime.class_names)} lớp: {', '.join(runtime.class_names)}) vào BotnetGAT!"
     )
-    await push_telemetry_to_server(f"Đã Hot-Reload Global Model {new_ver}")
+    await push_telemetry_to_server(f"Đã Hot-Reload Global Model {new_ver} ({len(runtime.class_names)} lớp)")
     await ws_manager.broadcast({
         "type": "model_reloaded",
         "model_version": new_ver,
+        "class_names": runtime.class_names,
         "state": runtime.snapshot(),
     })
-    return {"status": "reloaded", "model_version": new_ver}
+    return {"status": "reloaded", "model_version": new_ver, "class_names": runtime.class_names}
 
 
 @app.post("/api/explain")
@@ -1403,13 +1903,18 @@ async def reset_client_state(payload: Optional[Dict[str, Any]] = None):
     runtime.current_epoch = 0
     runtime.epoch_history = []
     runtime.has_new_class = False
+    runtime.last_trained_class_id = None
+    runtime.last_trained_class_name = None
     runtime.weights_sent = False
     runtime.eval_after = None
     runtime.last_captured_graph = None
     runtime.last_detection = None
     runtime.last_xai_result = None
+    runtime.class_names = list(CLASS_NAMES)
+    runtime.custom_class_profiles.clear()
+    runtime.learned_class_bank.clear()
+    expand_model_classes(runtime.model, len(CLASS_NAMES))
 
-    # Unblock any isolated IPs cleanly
     for ip in list(runtime.suspect_ips.keys()):
         runtime.iptables.unblock_ip(ip)
     runtime.suspect_ips.clear()
@@ -1423,7 +1928,7 @@ async def reset_client_state(payload: Optional[Dict[str, Any]] = None):
     else:
         await init_model_from_server({"version": "v1"})
 
-    runtime.add_log(f"Đã khôi phục Pod Client {CLIENT_ID} về trạng thái {mode.upper()}.")
+    runtime.add_log(f"Đã khôi phục Pod Client {CLIENT_ID} về trạng thái {mode.upper()} (4 lớp mặc định).")
     await ws_manager.broadcast({"type": "state_update", "state": runtime.snapshot()})
     return {"status": "ok", "mode": mode}
 

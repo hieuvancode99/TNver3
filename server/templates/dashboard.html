@@ -104,6 +104,12 @@
     .alert-item.cls-DoS { border-left-color: #f97316; }
     .alert-item.cls-Reconnaissance { border-left-color: #eab308; }
     .alert-item.cls-Normal { border-left-color: #10b981; }
+    .alert-item.cls-Custom { border-left-color: #c084fc; background-color: #1a1533; }
+    .novel-pill {
+      background: rgba(168, 85, 247, 0.22);
+      border: 1px solid #c084fc;
+      color: #f3e8ff;
+    }
     #subgraphCanvas {
       width: 100%;
       height: 360px;
@@ -315,9 +321,20 @@
                 </div>
               </div>
 
+              <!-- Active Global Class Schema Strip -->
+              <div class="p-2 rounded border border-secondary bg-dark bg-opacity-50 mb-2">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                  <span class="small fw-semibold text-info">
+                    <i class="bi bi-diagram-2-fill me-1"></i>Danh mục Lớp Toàn cục (Class-Incremental Schema):
+                  </span>
+                  <span id="globalClassCountBadge" class="badge novel-pill mono">4 Lớp</span>
+                </div>
+                <div id="globalClassPills" class="d-flex flex-wrap gap-1"></div>
+              </div>
+
               <!-- FedAvg Button -->
               <button id="btnAggregate" onclick="aggregateWeights()" class="btn btn-warning w-100 fw-bold py-2 mb-2 text-dark">
-                <i class="bi bi-layers-half me-1"></i>Tổng hợp trọng số (FedAvg Ưu tiên 85%/15%) &amp; Phát tán Hot-Reload
+                <i class="bi bi-layers-half me-1"></i>Tổng hợp Class-Incremental FedAvg (Hỗ trợ mở rộng Lớp thứ 5+) &amp; Hot-Reload
               </button>
               <div id="aggSummaryBanner" class="small text-info mono mb-2 d-none"></div>
 
@@ -325,7 +342,7 @@
               <div class="mt-2">
                 <div class="d-flex justify-content-between align-items-center mb-1">
                   <span class="small fw-semibold text-light">
-                    <i class="bi bi-bar-chart-steps text-success me-1"></i>Độ chính xác 4 Lớp: Global v1 (3 lớp) vs. Global Hiện tại
+                    <i class="bi bi-bar-chart-steps text-success me-1"></i>Độ chính xác Toàn bộ các Lớp (4 &rarr; 5+ lớp): Global v1 vs. Hiện tại
                   </span>
                   <span id="globalOverallAcc" class="mono small text-info">Overall: --%</span>
                 </div>
@@ -575,7 +592,7 @@
       const mBadge = document.getElementById(`c${cid}ModelBadge`);
       if (cData.model_loaded) {
         mBadge.className = 'badge bg-primary bg-opacity-25 border border-primary text-info mono';
-        mBadge.textContent = `Model: ${cData.current_model_version} (Đã nạp)`;
+        mBadge.textContent = `Model: ${cData.current_model_version} (${cData.num_classes || 4} lớp)`;
       } else {
         mBadge.className = 'badge bg-dark border border-secondary text-secondary';
         mBadge.textContent = 'Model: Chưa nạp';
@@ -620,17 +637,18 @@
       const wMeta = document.getElementById(`wMeta${cid}`);
       if (cData.weights_uploaded) {
         if (cData.has_new_class) {
-          wStatus.className = 'badge bg-danger';
-          wStatus.textContent = 'Lớp mới DDoS (85%)';
+          const isExpanded = (cData.uploaded_num_classes || 4) > 4;
+          wStatus.className = isExpanded ? 'badge novel-pill' : 'badge bg-danger';
+          wStatus.textContent = `Lớp mới: ${cData.trained_class_name || 'DDoS'} (${cData.uploaded_num_classes || 4} lớp)`;
         } else {
           wStatus.className = 'badge bg-success';
-          wStatus.textContent = 'Đã nhận .pth';
+          wStatus.textContent = `Đã nhận .pth (${cData.uploaded_num_classes || 4} lớp)`;
         }
         wMeta.textContent = `${cData.weight_size_kb} KB lúc ${cData.upload_time} (Raw: 0B)`;
       } else {
         wStatus.className = 'badge bg-secondary';
         wStatus.textContent = 'Chờ trọng số';
-        wMeta.textContent = `Phiên bản hiện tại: ${cData.current_model_version}`;
+        wMeta.textContent = `Phiên bản: ${cData.current_model_version} (${cData.num_classes || 4} lớp)`;
       }
     }
 
@@ -639,11 +657,24 @@
       document.getElementById('srvHost').textContent = st.server_pod?.pod_hostname || 'fl-server';
       document.getElementById('srvIp').textContent = st.server_pod?.pod_ip || '--';
 
+      const activeClasses = Array.isArray(st.class_names) && st.class_names.length >= 4
+        ? st.class_names
+        : ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
+
       const verBadge = document.getElementById('globalVersionBadge');
-      verBadge.textContent = `Global Model: ${st.model_version}`;
+      verBadge.textContent = `Global Model: ${st.model_version} (${activeClasses.length} lớp)`;
       verBadge.className = st.model_version === 'v1'
         ? 'version-pill bg-primary text-white mono'
         : 'version-pill bg-success text-white mono';
+
+      document.getElementById('globalClassCountBadge').textContent = `${activeClasses.length} Lớp`;
+      document.getElementById('globalClassPills').innerHTML = activeClasses.map((cname, idx) => {
+        const clsStyle = idx >= 4
+          ? 'badge novel-pill mono'
+          : (idx === 1 && st.model_version === 'v1' ? 'badge bg-dark border border-danger text-danger mono' : 'badge bg-dark border border-info text-light mono');
+        const suffix = idx >= 4 ? ' [MỚI]' : (idx === 1 && st.model_version === 'v1' ? ' [Chưa học]' : '');
+        return `<span class="${clsStyle}">y=${idx}: ${cname}${suffix}</span>`;
+      }).join('');
 
       if (st.clients?.['1']) updatePodCard('1', st.clients['1']);
       if (st.clients?.['2']) updatePodCard('2', st.clients['2']);
@@ -651,15 +682,15 @@
       if (st.last_aggregation_info) {
         const b = document.getElementById('aggSummaryBanner');
         b.classList.remove('d-none');
-        b.textContent = `[${st.last_aggregation_info.timestamp}] ${st.last_aggregation_info.strategy} -> ${st.last_aggregation_info.new_version}`;
+        b.textContent = `[${st.last_aggregation_info.timestamp}] ${st.last_aggregation_info.strategy} -> ${st.last_aggregation_info.new_version} (${st.last_aggregation_info.num_classes || activeClasses.length} lớp)`;
       }
 
-      // Update Global v1 vs Current chart
+      // Update Global v1 vs Current chart across all 4 -> 5+ classes!
       if (globalEvalChart && st.global_eval_v1 && st.global_eval_current) {
-        const classes = ['Normal', 'DDoS', 'DoS', 'Reconnaissance'];
-        globalEvalChart.data.datasets[0].data = classes.map(c => st.global_eval_v1.per_class_acc[c] || 0);
-        globalEvalChart.data.datasets[1].label = `Global Model ${st.model_version} (Hiện tại)`;
-        globalEvalChart.data.datasets[1].data = classes.map(c => st.global_eval_current.per_class_acc[c] || 0);
+        globalEvalChart.data.labels = activeClasses.map((c, idx) => `${c} (${idx})`);
+        globalEvalChart.data.datasets[0].data = activeClasses.map(c => st.global_eval_v1.per_class_acc[c] ?? 0);
+        globalEvalChart.data.datasets[1].label = `Global Model ${st.model_version} (${activeClasses.length} lớp)`;
+        globalEvalChart.data.datasets[1].data = activeClasses.map(c => st.global_eval_current.per_class_acc[c] ?? 0);
         globalEvalChart.update();
         document.getElementById('globalOverallAcc').textContent =
           `Overall ${st.model_version}: ${st.global_eval_current.overall_acc}%`;
@@ -707,7 +738,13 @@
       if (cls === 'DDoS') return 'bg-danger';
       if (cls === 'DoS') return 'bg-warning text-dark';
       if (cls === 'Reconnaissance') return 'bg-info text-dark';
-      return 'bg-success';
+      if (cls === 'Normal') return 'bg-success';
+      return 'novel-pill';
+    }
+
+    function borderClsForAlert(cls) {
+      if (['Normal', 'DDoS', 'DoS', 'Reconnaissance'].includes(cls)) return `cls-${cls}`;
+      return 'cls-Custom';
     }
 
     function renderAlertFeed() {
@@ -724,7 +761,7 @@
       container.innerHTML = filtered.map(a => {
         const activeCls = a.alert_id === selectedAlertId ? 'active-alert' : '';
         return `
-          <div class="alert-item cls-${a.predicted_class} ${activeCls}" onclick="selectAlert('${a.alert_id}')">
+          <div class="alert-item ${borderClsForAlert(a.predicted_class)} ${activeCls}" onclick="selectAlert('${a.alert_id}')">
             <div class="d-flex justify-content-between align-items-center">
               <span class="badge ${badgeForClass(a.predicted_class)}">${a.predicted_class} (${(a.confidence * 100).toFixed(1)}%)</span>
               <span class="mono small text-secondary">${a.timestamp}</span>

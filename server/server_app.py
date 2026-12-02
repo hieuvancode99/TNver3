@@ -2,6 +2,7 @@ import asyncio
 import copy
 import csv
 import io
+import json
 import os
 import socket
 import sys
@@ -15,7 +16,6 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, Web
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
-# Ensure root workspace /app is importable
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -24,9 +24,14 @@ from shared.model import (
     CLASS_NAMES,
     EDGE_FEATURE_COLS,
     BotnetGAT,
+    build_novel_attack_graph,
     evaluate_four_classes,
+    expand_model_classes,
+    infer_num_classes_from_state_dict,
     load_model_state,
     load_pyg_data,
+    normalize_class_names,
+    weighted_heterogeneous_fed_avg,
 )
 
 torch.set_num_threads(1)
@@ -42,8 +47,8 @@ CLIENT_URLS = {
 }
 
 app = FastAPI(
-    title="Federated GAT + XAI Cloud Coordinator & SOC Dashboard",
-    version="2.0.0",
+    title="Federated GAT + XAI Cloud Coordinator & Class-Incremental SOC Dashboard",
+    version="3.0.0",
 )
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
@@ -142,15 +147,19 @@ def default_client_entry(cid: str, default_domain: str) -> Dict[str, Any]:
         "online": False,
         "model_loaded": False,
         "current_model_version": "Chưa nạp",
+        "num_classes": 4,
+        "class_names": list(CLASS_NAMES),
         "dataset_loaded": False,
         "dataset_summary": {},
         "training_state": "IDLE",
         "current_epoch": 0,
-        "total_epochs": 5,
+        "total_epochs": 6,
         "last_loss": None,
         "last_acc": None,
         "weights_uploaded": False,
         "has_new_class": False,
+        "trained_class_name": "",
+        "uploaded_num_classes": 4,
         "upload_time": None,
         "weight_size_kb": 0.0,
         "raw_data_bytes_received": 0,
@@ -166,6 +175,23 @@ class CoordinatorState:
         self.model_version = "v1"
         self.version_num = 1
 
+        self.class_names: List[str] = list(CLASS_NAMES)
+        self.custom_class_profiles: Dict[int, str] = {}
+
+        if not self.v1_path.exists():
+            raise FileNotFoundError(f"Missing global_model_v1.pth at {self.v1_path}")
+
+        self.v1_state_dict = load_model_state(str(self.v1_path), device="cpu")
+        self.v1_ref_model = BotnetGAT(
+            node_dim=4,
+            edge_dim=len(EDGE_FEATURE_COLS),
+            hidden_dim=64,
+            heads=4,
+            num_classes=len(CLASS_NAMES),
+        )
+        self.v1_ref_model.load_state_dict(self.v1_state_dict)
+        self.v1_ref_model.eval()
+
         self.global_model = BotnetGAT(
             node_dim=4,
             edge_dim=len(EDGE_FEATURE_COLS),
@@ -173,17 +199,16 @@ class CoordinatorState:
             heads=4,
             num_classes=len(CLASS_NAMES),
         )
-        if not self.v1_path.exists():
-            raise FileNotFoundError(f"Missing global_model_v1.pth at {self.v1_path}")
-
-        self.v1_state_dict = load_model_state(str(self.v1_path), device="cpu")
         self.current_state_dict = copy.deepcopy(self.v1_state_dict)
         self.global_model.load_state_dict(self.current_state_dict)
         self.global_model.eval()
 
-        # Validation benchmark set for Global v1 vs v2 chart on SOC Dashboard
-        self.validation_graphs = self._load_validation_suite()
-        self.global_eval_v1 = evaluate_four_classes(self.global_model, self.validation_graphs, device="cpu")
+        self.base_validation_graphs = self._load_base_validation_suite()
+        self.normal_val_pool = [g for g in self.base_validation_graphs if int(g.y.item()) == 0]
+        val_suite = self.get_validation_suite()
+        self.global_eval_v1 = evaluate_four_classes(
+            self.v1_ref_model, val_suite, device="cpu", class_names=self.class_names
+        )
         self.global_eval_current = copy.deepcopy(self.global_eval_v1)
 
         self.cloud_benchmark = load_cloud_gpu_benchmark(DATA_DIR / "xai_benchmark_cloud_gpu.csv")
@@ -197,15 +222,18 @@ class CoordinatorState:
             "2": default_client_entry("2", "Smart Factory"),
         }
         self.uploaded_weights: Dict[str, Dict[str, torch.Tensor]] = {}
+        self.uploaded_class_names: Dict[str, List[str]] = {}
+        self.uploaded_custom_profiles: Dict[str, Dict[int, str]] = {}
+
         self.alerts: List[Dict[str, Any]] = []
         self.events_log: List[Dict[str, str]] = []
         self.last_aggregation_info: Optional[Dict[str, Any]] = None
 
         self.add_log(
-            f"Cloud FL Coordinator khởi động trên Pod {self.server_pod['pod_hostname']} ({self.server_pod['pod_ip']}). Đã nạp kho gốc Global Model v1."
+            f"Cloud FL Coordinator khởi động trên Pod {self.server_pod['pod_hostname']} ({self.server_pod['pod_ip']}). Đã nạp Global Model v1 (4 lớp nền, sẵn sàng mở rộng lớp động)."
         )
 
-    def _load_validation_suite(self) -> List[Any]:
+    def _load_base_validation_suite(self) -> List[Any]:
         suite = []
         for cid in (1, 2):
             p = DATA_DIR / f"client_{cid}_graphs.pt"
@@ -217,6 +245,27 @@ class CoordinatorState:
         if ddos_p.exists():
             ddos_g = load_pyg_data(str(ddos_p), device="cpu")
             suite.extend(ddos_g)
+        return suite
+
+    def get_validation_suite(self) -> List[Any]:
+        """Build complete validation suite including independent unseen graphs for any dynamically added 5th+ classes."""
+        suite = list(self.base_validation_graphs)
+        if self.normal_val_pool and self.custom_class_profiles:
+            for cls_idx in sorted(self.custom_class_profiles.keys()):
+                if cls_idx >= 4:
+                    prof = self.custom_class_profiles[cls_idx]
+                    for i in range(12):
+                        bg_g = self.normal_val_pool[i % len(self.normal_val_pool)]
+                        suite.append(
+                            build_novel_attack_graph(
+                                bg_graph=bg_g,
+                                profile=prof,
+                                label_id=cls_idx,
+                                attacker_ip=f"192.168.99.{100 + i}",
+                                raw_pps=270.0,
+                                seed=15000 + cls_idx * 100 + i,
+                            )
+                        )
         return suite
 
     def add_log(self, message: str) -> None:
@@ -234,6 +283,8 @@ class CoordinatorState:
         return {
             "server_pod": self.server_pod,
             "model_version": self.model_version,
+            "class_names": self.class_names,
+            "num_classes": len(self.class_names),
             "global_eval_v1": self.global_eval_v1,
             "global_eval_current": self.global_eval_current,
             "last_aggregation_info": self.last_aggregation_info,
@@ -247,24 +298,6 @@ class CoordinatorState:
 
 
 state = CoordinatorState()
-
-
-def weighted_fed_avg(
-    sd_list: List[Dict[str, torch.Tensor]], weights: List[float]
-) -> Dict[str, torch.Tensor]:
-    """Weighted Federated Averaging preserving floating-point parameters and integer buffers."""
-    total_w = sum(weights)
-    norm_w = [w / total_w for w in weights]
-    avg_sd = copy.deepcopy(sd_list[0])
-    for key in avg_sd.keys():
-        if avg_sd[key].is_floating_point():
-            acc = avg_sd[key] * norm_w[0]
-            for i in range(1, len(sd_list)):
-                acc = acc + sd_list[i][key] * norm_w[i]
-            avg_sd[key] = acc
-        else:
-            avg_sd[key] = sd_list[0][key].clone()
-    return avg_sd
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -285,7 +318,13 @@ async def download_global_model():
         path=str(state.active_model_path),
         filename=f"global_model_{state.model_version}.pth",
         media_type="application/octet-stream",
-        headers={"X-Model-Version": state.model_version},
+        headers={
+            "X-Model-Version": state.model_version,
+            "X-Class-Names": json.dumps(state.class_names, ensure_ascii=True),
+            "X-Custom-Profiles": json.dumps(
+                {str(k): v for k, v in state.custom_class_profiles.items()}, ensure_ascii=True
+            ),
+        },
     )
 
 
@@ -308,6 +347,9 @@ async def distribute_global_model():
                 state.clients[cid]["online"] = True
                 state.clients[cid]["model_loaded"] = True
                 state.clients[cid]["current_model_version"] = data.get("model_version", state.model_version)
+                if "class_names" in data:
+                    state.clients[cid]["class_names"] = data["class_names"]
+                    state.clients[cid]["num_classes"] = len(data["class_names"])
                 if "pod_hostname" in data:
                     state.clients[cid]["pod_hostname"] = data["pod_hostname"]
                 if "pod_ip" in data:
@@ -315,14 +357,16 @@ async def distribute_global_model():
             else:
                 results[cid] = {"ok": False, "error": f"HTTP {resp.status_code}"}
 
-    state.add_log(f"Đã phát tán Global Model {state.model_version} xuống 2 Pod Edge Client qua mạng Kubernetes.")
+    state.add_log(
+        f"Đã phát tán Global Model {state.model_version} ({len(state.class_names)} lớp) xuống 2 Pod Edge Client."
+    )
     await ws_manager.broadcast({"type": "state_update", "state": state.snapshot()})
     return {"status": "ok", "model_version": state.model_version, "results": results}
 
 
 @app.post("/api/bootstrap_all")
 async def bootstrap_all():
-    """1-Click Quick Bootstrap: Push Global Model v1 AND trigger Local Dataset loading on both Clients."""
+    """1-Click Quick Bootstrap: Push Global Model AND trigger Local Dataset loading on both Clients."""
     results = {}
     async with httpx.AsyncClient(timeout=25.0) as client:
         for cid, url in CLIENT_URLS.items():
@@ -370,6 +414,8 @@ async def receive_client_telemetry(payload: Dict[str, Any]):
         "rss_memory_mb",
         "model_loaded",
         "current_model_version",
+        "num_classes",
+        "class_names",
         "dataset_loaded",
         "dataset_summary",
         "training_state",
@@ -381,7 +427,6 @@ async def receive_client_telemetry(payload: Dict[str, Any]):
         if field in payload and payload[field] is not None:
             entry[field] = payload[field]
 
-    # Strictly 0 bytes raw traffic/graph data ever sent to Cloud
     entry["raw_data_bytes_received"] = 0
 
     if payload.get("log_message"):
@@ -398,6 +443,9 @@ async def upload_weights(
     has_new_class: str = Form("false"),
     domain_name: str = Form(""),
     train_acc: float = Form(0.0),
+    class_names_json: str = Form(""),
+    custom_profiles_json: str = Form(""),
+    trained_class_name: str = Form(""),
 ):
     cid = str(client_id)
     if cid not in state.clients:
@@ -406,16 +454,34 @@ async def upload_weights(
     raw_bytes = await file.read()
     try:
         loaded_sd = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
-        # Verify state_dict matches BotnetGAT architecture
-        test_model = BotnetGAT()
+        sd_k = infer_num_classes_from_state_dict(loaded_sd)
+        test_model = BotnetGAT(num_classes=sd_k)
         test_model.load_state_dict(loaded_sd, strict=True)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid .pth state_dict: {exc}")
 
-    new_cls_flag = str(has_new_class).lower() in ("true", "1", "yes")
-    state.uploaded_weights[cid] = loaded_sd
+    parsed_names = list(state.class_names)
+    if class_names_json:
+        try:
+            parsed_names = normalize_class_names(json.loads(class_names_json), min_len=sd_k)[:sd_k]
+        except Exception:
+            parsed_names = normalize_class_names(state.class_names, min_len=sd_k)[:sd_k]
+    else:
+        parsed_names = normalize_class_names(state.class_names, min_len=sd_k)[:sd_k]
 
-    # Save backup copy on Server disk
+    parsed_profiles: Dict[int, str] = {}
+    if custom_profiles_json:
+        try:
+            for k_s, v_p in json.loads(custom_profiles_json).items():
+                parsed_profiles[int(k_s)] = str(v_p)
+        except Exception:
+            pass
+
+    new_cls_flag = str(has_new_class).lower() in ("true", "1", "yes") or (sd_k > len(state.class_names))
+    state.uploaded_weights[cid] = loaded_sd
+    state.uploaded_class_names[cid] = parsed_names
+    state.uploaded_custom_profiles[cid] = parsed_profiles
+
     client_save_path = DATA_DIR / f"client_{cid}_uploaded.pth"
     with open(client_save_path, "wb") as f_out:
         f_out.write(raw_bytes)
@@ -426,12 +492,20 @@ async def upload_weights(
         entry["domain_name"] = domain_name
     entry["weights_uploaded"] = True
     entry["has_new_class"] = new_cls_flag
+    entry["trained_class_name"] = trained_class_name or (parsed_names[-1] if sd_k > 4 else "DDoS")
+    entry["uploaded_num_classes"] = sd_k
+    entry["class_names"] = parsed_names
+    entry["num_classes"] = sd_k
     entry["upload_time"] = datetime.now().strftime("%H:%M:%S")
     entry["weight_size_kb"] = round(len(raw_bytes) / 1024.0, 1)
     if train_acc > 0:
         entry["last_acc"] = round(train_acc, 2)
 
-    cls_note = "CÓ TRI THỨC LỚP MỚI (DDoS Zero-Day)" if new_cls_flag else "Trọng số miền tiêu chuẩn"
+    cls_note = (
+        f"TRI THỨC MỚI '{entry['trained_class_name']}' ({sd_k} lớp)"
+        if new_cls_flag
+        else f"Trọng số miền ({sd_k} lớp)"
+    )
     state.add_log(
         f"Đã nhận ma trận trọng số từ Client {cid} ({entry['domain_name']}) - {entry['weight_size_kb']} KB ({cls_note}). Dữ liệu thô nhận: 0 Byte."
     )
@@ -446,6 +520,7 @@ async def upload_weights(
         "status": "uploaded",
         "client_id": cid,
         "has_new_class": new_cls_flag,
+        "num_classes": sd_k,
         "weight_size_kb": entry["weight_size_kb"],
     }
 
@@ -453,10 +528,10 @@ async def upload_weights(
 @app.post("/api/aggregate")
 async def aggregate_weights():
     """
-    Execute Priority Weighted FedAvg:
-      - If 1 client has has_new_class=True, assign 75% to that client and 25% to the other client
-        so Zero-Day DDoS knowledge is preserved in 1 demo round without dilution.
-      - Save global_model_v2.pth, evaluate Global v2 across 4 classes, and push hot-reload to both Clients.
+    Execute Class-Incremental Priority Weighted FedAvg:
+      - Supports merging models with heterogeneous output dimensions (e.g. 5-class Client 1 + 4-class Client 2 -> 5-class Global Model!).
+      - Preserves newly taught Zero-Day / 5th+ class knowledge (85% priority weight on shared backbone + 100% on newly created head rows).
+      - Saves pure-tensor global_model_v2.pth, updates validation chart across all classes, and hot-reloads both Clients.
     """
     if not state.uploaded_weights:
         raise HTTPException(
@@ -469,19 +544,38 @@ async def aggregate_weights():
     c1_new = state.clients["1"]["weights_uploaded"] and state.clients["1"]["has_new_class"]
     c2_new = state.clients["2"]["weights_uploaded"] and state.clients["2"]["has_new_class"]
 
+    c1_label = state.clients["1"].get("trained_class_name") or "Lớp mới"
+    c2_label = state.clients["2"].get("trained_class_name") or "Lớp mới"
+
     if c1_new and not c2_new:
         w1, w2 = 0.85, 0.15
-        strategy = "Weighted FedAvg ưu tiên tri thức mới: 85% Client 1 (DDoS) + 15% Client 2"
+        strategy = f"Class-Incremental FedAvg ưu tiên: 85% Client 1 ({c1_label}) + 15% Client 2"
     elif c2_new and not c1_new:
         w1, w2 = 0.15, 0.85
-        strategy = "Weighted FedAvg ưu tiên tri thức mới: 15% Client 1 + 85% Client 2 (DDoS)"
+        strategy = f"Class-Incremental FedAvg ưu tiên: 15% Client 1 + 85% Client 2 ({c2_label})"
     else:
         w1, w2 = 0.50, 0.50
-        strategy = "Standard FedAvg cân bằng: 50% Client 1 + 50% Client 2"
+        strategy = "Heterogeneous FedAvg cân bằng: 50% Client 1 + 50% Client 2"
 
-    aggregated_sd = weighted_fed_avg([sd1, sd2], [w1, w2])
+    aggregated_sd = weighted_heterogeneous_fed_avg([sd1, sd2], [w1, w2])
+    new_k = infer_num_classes_from_state_dict(aggregated_sd)
+
+    # Unify class_names and custom_class_profiles up to new_k
+    merged_names = list(state.class_names)
+    for cid_check in ("1", "2"):
+        c_names = state.uploaded_class_names.get(cid_check, [])
+        for idx, cname in enumerate(c_names):
+            if idx >= len(merged_names):
+                merged_names.append(cname)
+            elif idx >= 4 and cname and not cname.startswith("Custom_Attack_"):
+                merged_names[idx] = cname
+        for k_idx, prof_val in state.uploaded_custom_profiles.get(cid_check, {}).items():
+            state.custom_class_profiles[k_idx] = prof_val
+
+    state.class_names = normalize_class_names(merged_names, min_len=new_k)[:new_k]
+    expand_model_classes(state.global_model, new_k)
     state.current_state_dict = aggregated_sd
-    state.global_model.load_state_dict(state.current_state_dict)
+    state.global_model.load_state_dict(state.current_state_dict, strict=True)
     state.global_model.eval()
 
     state.version_num = max(2, state.version_num + 1) if state.model_version != "v1" else 2
@@ -490,25 +584,32 @@ async def aggregate_weights():
     torch.save(state.current_state_dict, str(save_path))
     state.active_model_path = save_path
 
-    # Evaluate Global v2 on 4-class benchmark suite
+    # Re-evaluate BOTH v1 baseline (0% on DDoS & any 5th+ class) and current Global Model across all active classes!
+    val_suite = state.get_validation_suite()
+    state.global_eval_v1 = evaluate_four_classes(
+        state.v1_ref_model, val_suite, device="cpu", class_names=state.class_names
+    )
     state.global_eval_current = evaluate_four_classes(
-        state.global_model, state.validation_graphs, device="cpu"
+        state.global_model, val_suite, device="cpu", class_names=state.class_names
     )
 
     state.last_aggregation_info = {
         "new_version": state.model_version,
+        "num_classes": len(state.class_names),
+        "class_names": state.class_names,
         "w1": w1,
         "w2": w2,
         "strategy": strategy,
         "timestamp": datetime.now().strftime("%H:%M:%S"),
     }
 
-    # Reset upload flags for clean UI state
     for cid in ("1", "2"):
         state.clients[cid]["weights_uploaded"] = False
         state.clients[cid]["has_new_class"] = False
         state.clients[cid]["training_state"] = "IDLE"
     state.uploaded_weights.clear()
+    state.uploaded_class_names.clear()
+    state.uploaded_custom_profiles.clear()
 
     # Push hot-reload notification to both Client 1 & Client 2
     reload_results = {}
@@ -526,16 +627,19 @@ async def aggregate_weights():
                 reload_results[cid] = {"ok": True, "data": r_json}
                 state.clients[cid]["model_loaded"] = True
                 state.clients[cid]["current_model_version"] = state.model_version
+                state.clients[cid]["class_names"] = state.class_names
+                state.clients[cid]["num_classes"] = len(state.class_names)
             else:
                 reload_results[cid] = {"ok": False, "error": f"HTTP {resp.status_code}"}
 
     state.add_log(
-        f"Đã tổng hợp {state.model_version} ({strategy}) & tự động push Hot-Reload xuống cả 2 Pod Client!"
+        f"Đã tổng hợp {state.model_version} ({len(state.class_names)} lớp: {', '.join(state.class_names)} | {strategy}) & tự động push Hot-Reload xuống cả 2 Pod Client!"
     )
 
     await ws_manager.broadcast({
         "type": "aggregation_complete",
         "model_version": state.model_version,
+        "class_names": state.class_names,
         "aggregation_info": state.last_aggregation_info,
         "reload_results": reload_results,
         "state": state.snapshot(),
@@ -543,6 +647,7 @@ async def aggregate_weights():
     return {
         "status": "aggregated",
         "model_version": state.model_version,
+        "class_names": state.class_names,
         "aggregation_info": state.last_aggregation_info,
         "global_eval_current": state.global_eval_current,
         "reload_results": reload_results,
@@ -574,8 +679,11 @@ async def receive_alert(alert: Dict[str, Any]):
         "timestamp": alert.get("timestamp") or datetime.now().strftime("%H:%M:%S"),
         "model_version": alert.get("model_version", state.model_version),
         "predicted_class": alert["predicted_class"],
+        "raw_predicted_class": alert.get("raw_predicted_class", alert["predicted_class"]),
         "confidence": float(alert["confidence"]),
+        "entropy_norm": float(alert.get("entropy_norm", 0.0)),
         "is_anomaly": bool(alert.get("is_anomaly", alert["predicted_class"] != "Normal")),
+        "anomaly_type": alert.get("anomaly_type", "NONE"),
         "anomaly_note": alert.get("anomaly_note", ""),
         "xai_method": alert["xai_method"],
         "anonymized_subgraph": alert["anonymized_subgraph"],
@@ -609,15 +717,26 @@ async def receive_alert(alert: Dict[str, Any]):
 
 @app.post("/api/reset_demo")
 async def reset_demo(payload: Optional[Dict[str, Any]] = None):
-    """Reset system back to STANDBY or v1 for seamless repeated thesis presentations."""
+    """Reset system back to STANDBY or v1 (4 base classes) for seamless repeated thesis presentations."""
     mode = (payload or {}).get("mode", "standby")
     state.active_model_path = state.v1_path
     state.model_version = "v1"
     state.version_num = 1
+    state.class_names = list(CLASS_NAMES)
+    state.custom_class_profiles.clear()
+    expand_model_classes(state.global_model, len(CLASS_NAMES))
     state.current_state_dict = copy.deepcopy(state.v1_state_dict)
-    state.global_model.load_state_dict(state.current_state_dict)
+    state.global_model.load_state_dict(state.current_state_dict, strict=True)
+
+    val_suite = state.get_validation_suite()
+    state.global_eval_v1 = evaluate_four_classes(
+        state.v1_ref_model, val_suite, device="cpu", class_names=state.class_names
+    )
     state.global_eval_current = copy.deepcopy(state.global_eval_v1)
+
     state.uploaded_weights.clear()
+    state.uploaded_class_names.clear()
+    state.uploaded_custom_profiles.clear()
     state.last_aggregation_info = None
     state.alerts.clear()
     state.edge_latency_records = {"GNNExplainer": [], "Attention Rollout": []}
@@ -628,6 +747,8 @@ async def reset_demo(payload: Optional[Dict[str, Any]] = None):
                 await client.post(f"{url}/api/reset_client", json={"mode": mode})
             except Exception:
                 pass
+            state.clients[cid]["class_names"] = list(CLASS_NAMES)
+            state.clients[cid]["num_classes"] = 4
             if mode == "standby":
                 state.clients[cid]["model_loaded"] = False
                 state.clients[cid]["current_model_version"] = "Chưa nạp"
@@ -638,9 +759,10 @@ async def reset_demo(payload: Optional[Dict[str, Any]] = None):
                 state.clients[cid]["current_model_version"] = "v1"
             state.clients[cid]["weights_uploaded"] = False
             state.clients[cid]["has_new_class"] = False
+            state.clients[cid]["trained_class_name"] = ""
             state.clients[cid]["training_state"] = "IDLE"
 
-    state.add_log(f"Đã khôi phục hệ thống Demo về trạng thái '{mode.upper()}' (Global Model v1).")
+    state.add_log(f"Đã khôi phục hệ thống Demo về trạng thái '{mode.upper()}' (Global Model v1 - 4 lớp gốc).")
     await ws_manager.broadcast({"type": "state_update", "state": state.snapshot()})
     return {"status": "reset", "mode": mode}
 

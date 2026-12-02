@@ -35,4 +35,10 @@ TNVer33/
    - **Edge Client 1 (Smart Home)**: `http://localhost:8001` *(NodePort tấn công từ Kali: `:30001`)*
    - **Edge Client 2 (Smart Factory)**: `http://localhost:8002` *(NodePort tấn công từ Kali: `:30002`)*
 
+## Điểm nổi bật của kịch bản vận hành chuẩn SOC (Open-Set + Class-Incremental FL)
+
+1. **Phát hiện Bất thường Mở khách quan (Open-Set OOD & Graph Topology Forensics)**: Không dùng nhãn đáp án cứng; kết hợp hình thái đồ thị (`Fan-in`, `srate_z`, `drate_z`, `state_z`) với độ bất định `Softmax Entropy` & `Margin` để phát hiện cả `Zero-Day DDoS` lẫn các kiểu tấn công hoàn toàn mới từ Kali Linux.
+2. **Quy trình Chuyên gia SOC có XAI dẫn đường (Human-in-the-Loop)**: Cô lập IP tức thời bằng `iptables` $\rightarrow$ Chạy `Attention Rollout` / `GNNExplainer` xem Subgraph nội bộ $\rightarrow$ Chuyên gia chọn nhãn đã có (`y = 0..3`) **hoặc tự đặt tên Lớp tấn công mới thứ 5, thứ 6 (`y = 4, 5...`)**.
+3. **Mở rộng Động Tầng Phân loại & Hợp nhất Liên kết Đứt gãy Kích thước (`Dynamic Head Expansion + Heterogeneous FedAvg`)**: Tự động mở rộng `BotnetGAT.classifier[4]` từ `Linear(64, K)` lên `Linear(64, K+1)` ngay tại Pod biên (vẫn tương thích 100% `global_model_v1.pth` lúc khởi động), đóng băng gradient các khe vắng mặt chống quên kiến thức, và đồng bộ lớp mới sang toàn bộ các miền IoT khác qua `FedAvg` mà không gửi bất kỳ byte dữ liệu thô nào lên Cloud!
+
 Chi tiết thiết kế kiến trúc xem thêm tại [implementation_plan.md](implementation_plan.md).
